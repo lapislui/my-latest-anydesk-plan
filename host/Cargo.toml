@@ -1,0 +1,12 @@
+[package]
+name = "rph-host"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 1 host: captures the Windows desktop, encodes H.264 on the GPU, streams it to the Android app over the LAN"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true

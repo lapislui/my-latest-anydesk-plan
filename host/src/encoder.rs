@@ -1,0 +1,147 @@
+//! Runs ffmpeg to capture the screen (DXGI Desktop Duplication via the `ddagrab` filter) and
+//! encode it with NVENC, then streams the encoded frames back through a channel.
+//!
+//! Phase 1 uses ffmpeg as a stepping stone so we can measure the phone side first. Later
+//! phases replace it with native capture + NVENC calls in Rust.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::thread;
+
+use crate::config::{CapturePath, Config};
+use crate::flv::{EncodedFrame, FlvReader};
+
+pub struct Encoder {
+    child: Child,
+    pub frames: Receiver<EncodedFrame>,
+}
+
+impl Encoder {
+    /// Starts ffmpeg for one capture path (`Direct` or `Copy`, never `Auto`).
+    pub fn start(cfg: &Config, path: CapturePath) -> Result<Encoder, String> {
+        let args = ffmpeg_args(cfg, path);
+        println!("[host] starting ffmpeg ({path} path)");
+        let mut child = Command::new(&cfg.ffmpeg)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "could not start ffmpeg at '{}': {e}. Install a full Windows build \
+                     (gyan.dev 'full' or BtbN 'gpl'), add it to PATH, or pass --ffmpeg <path>",
+                    cfg.ffmpeg
+                )
+            })?;
+
+        let stderr = child.stderr.take().expect("stderr is piped");
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("[ffmpeg] {line}");
+            }
+        });
+
+        let stdout = child.stdout.take().expect("stdout is piped");
+        // Two frames of slack: enough to absorb jitter without building visible delay.
+        let (tx, rx) = sync_channel::<EncodedFrame>(2);
+        thread::spawn(move || {
+            let mut reader = match FlvReader::new(BufReader::with_capacity(1 << 20, stdout)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[host] ffmpeg produced no usable output: {e}");
+                    return;
+                }
+            };
+            loop {
+                match reader.next_frame() {
+                    Ok(Some(frame)) => {
+                        if tx.send(frame).is_err() {
+                            return; // client gone, encoder being stopped
+                        }
+                    }
+                    Ok(None) => {
+                        eprintln!("[host] ffmpeg stream ended");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("[host] error reading ffmpeg output: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Encoder { child, frames: rx })
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Builds the ffmpeg command line. Kept separate so it can be unit-tested and printed.
+pub fn ffmpeg_args(cfg: &Config, path: CapturePath) -> Vec<String> {
+    let capture = format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1", cfg.display, cfg.fps);
+    let filter = match path {
+        // GPU textures go straight to NVENC.
+        CapturePath::Direct | CapturePath::Auto => capture,
+        // Copy to system memory, convert to NV12, then upload to NVENC. Works when the
+        // screen is on a different GPU than the encoder (hybrid-graphics laptops).
+        CapturePath::Copy => format!("{capture},hwdownload,format=bgra,format=nv12"),
+    };
+    let bitrate = format!("{}M", cfg.bitrate_mbps);
+    // VBV of about one frame keeps every frame small, which is what keeps latency low.
+    let vbv_kbits = (cfg.bitrate_mbps * 1000 / cfg.fps).max(1);
+    let gop = (cfg.fps * 2).to_string(); // a keyframe every 2 s so a reconnect recovers fast
+
+    [
+        "-hide_banner", "-loglevel", "warning",
+        "-fflags", "nobuffer", "-flags", "low_delay",
+        "-filter_complex", &filter,
+        "-c:v", "h264_nvenc",
+        "-preset", "p1", "-tune", "ull",
+        "-zerolatency", "1", "-delay", "0",
+        "-rc", "cbr", "-b:v", &bitrate, "-maxrate", &bitrate,
+        "-bufsize", &format!("{vbv_kbits}k"),
+        "-bf", "0", "-g", &gop,
+        "-profile:v", "high",
+        "-flush_packets", "1",
+        "-f", "flv", "pipe:1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_path_feeds_gpu_frames() {
+        let args = ffmpeg_args(&Config::default(), CapturePath::Direct);
+        let filter = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert_eq!(filter, "ddagrab=output_idx=0:framerate=60:draw_mouse=1");
+        assert!(args.contains(&"h264_nvenc".to_string()));
+        assert_eq!(args.last().unwrap(), "pipe:1");
+    }
+
+    #[test]
+    fn copy_path_downloads_and_converts() {
+        let args = ffmpeg_args(&Config::default(), CapturePath::Copy);
+        let filter = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(filter.ends_with(",hwdownload,format=bgra,format=nv12"));
+    }
+
+    #[test]
+    fn bufsize_is_about_one_frame() {
+        let args = ffmpeg_args(&Config::default(), CapturePath::Direct);
+        let i = args.iter().position(|a| a == "-bufsize").unwrap();
+        assert_eq!(args[i + 1], "333k"); // 20 Mbit/s / 60 fps
+    }
+}
