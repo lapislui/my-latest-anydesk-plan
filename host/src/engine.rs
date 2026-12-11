@@ -326,9 +326,9 @@ fn read_hello(ch: &mut TlsChannel, devices: &mut PairedDevices, st: &mut State) 
 fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>) -> Result<SessionEnd, String> {
     let epoch = Instant::now();
     let log = Arc::clone(&st.log);
-    let (encoder, first) = start_encoder(cfg, &log)?;
-    if send_frame(&mut ch, &first, epoch).is_err() {
-        return Ok(SessionEnd::PhoneLeft);
+    let (mut encoder, first, mut path) = start_encoder(cfg, None, &log)?;
+    if let Err(e) = send_frame(&mut ch, &first, epoch) {
+        return Err(send_failed(e));
     }
 
     let audio = (!cfg.no_audio).then(|| {
@@ -346,13 +346,13 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     let mut stats = Stats::new();
     stats.add(&first);
     let mut last_frame = Instant::now();
-    let gone = Ok(SessionEnd::PhoneLeft);
+    let mut restarts = Restarts::new();
 
     loop {
         match encoder.frames.recv_timeout(STREAM_TICK) {
             Ok(frame) => {
-                if send_frame(&mut ch, &frame, epoch).is_err() {
-                    return gone;
+                if let Err(e) = send_frame(&mut ch, &frame, epoch) {
+                    return Err(send_failed(e));
                 }
                 last_frame = Instant::now();
                 stats.add(&frame);
@@ -360,40 +360,57 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                     (st.sink)(Event::Stats { fps, mbps });
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if last_frame.elapsed() > STALL_TIMEOUT {
-                    return Err("video encoder stalled: no frames for 3 s (see the [ffmpeg] lines)".into());
+            Err(RecvTimeoutError::Timeout) if last_frame.elapsed() <= STALL_TIMEOUT => {}
+            Err(why) => {
+                // Screen capture ends when Windows takes the desktop away: a game or video going
+                // fullscreen, a resolution change, the lock screen or a UAC prompt. Restart it and
+                // keep the phone connected; the next frame is a keyframe so the phone recovers.
+                let what = match why {
+                    RecvTimeoutError::Timeout => "screen capture stalled (no frames for 3 s)",
+                    RecvTimeoutError::Disconnected => "screen capture stopped (see the [ffmpeg] lines)",
+                };
+                log(format!("{what}; restarting it"));
+                drop(encoder);
+                let (enc, first, p) = restart_encoder(cfg, path, &log, &mut restarts)?;
+                encoder = enc;
+                path = p;
+                if let Err(e) = send_frame(&mut ch, &first, epoch) {
+                    return Err(send_failed(e));
                 }
+                last_frame = Instant::now();
+                log("screen capture is back".into());
             }
-            Err(RecvTimeoutError::Disconnected) => return Err("ffmpeg stopped (see the [ffmpeg] lines)".into()),
         }
 
         if let Some(a) = &audio {
             while let Ok(pcm) = a.packets.try_recv() {
                 let payload = protocol::audio_payload(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
-                if ch.send(&protocol::encode_message(protocol::TYPE_AUDIO, now_us(epoch), &payload)).is_err() {
-                    return gone;
+                if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_AUDIO, now_us(epoch), &payload)) {
+                    return Err(send_failed(e));
                 }
             }
         }
         if let Some(c) = &clip {
             while let Ok(text) = c.to_phone.try_recv() {
                 let msg = protocol::encode_message(protocol::TYPE_CLIPBOARD, now_us(epoch), text.as_bytes());
-                if ch.send(&msg).is_err() {
-                    return gone;
+                if let Err(e) = ch.send(&msg) {
+                    return Err(send_failed(e));
                 }
             }
         }
 
         match ch.poll_read(&mut inbox) {
             Ok(true) => {}
-            Ok(false) | Err(_) => return gone,
+            Ok(false) => return Ok(SessionEnd::PhoneLeft),
+            // Phones often just drop the socket instead of a clean TLS goodbye.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(SessionEnd::PhoneLeft),
+            Err(e) => return Err(format!("connection error while reading from the phone: {e}")),
         }
         for msg in protocol::drain_messages(&mut inbox) {
             match msg {
                 InMsg::Ping(t) => {
-                    if ch.send(&protocol::encode_message(protocol::TYPE_PONG, now_us(epoch), &t)).is_err() {
-                        return gone;
+                    if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_PONG, now_us(epoch), &t)) {
+                        return Err(send_failed(e));
                     }
                 }
                 InMsg::Clipboard(text) => {
@@ -432,19 +449,22 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     }
 }
 
-/// Tries each capture path in turn and returns the first that produces a frame.
-fn start_encoder(cfg: &Config, log: &Log) -> Result<(Encoder, EncodedFrame), String> {
-    let paths: &[CapturePath] = match cfg.path {
-        CapturePath::Auto => &[CapturePath::Direct, CapturePath::Copy],
-        CapturePath::Direct => &[CapturePath::Direct],
-        CapturePath::Copy => &[CapturePath::Copy],
+/// Tries each capture path in turn and returns the first that produces a frame, and its path.
+/// `known` is a path that already worked this session; it is tried alone.
+fn start_encoder(cfg: &Config, known: Option<CapturePath>, log: &Log) -> Result<(Encoder, EncodedFrame, CapturePath), String> {
+    let paths: &[CapturePath] = match (known, cfg.path) {
+        (Some(CapturePath::Direct), _) => &[CapturePath::Direct],
+        (Some(CapturePath::Copy), _) => &[CapturePath::Copy],
+        (_, CapturePath::Auto) => &[CapturePath::Direct, CapturePath::Copy],
+        (_, CapturePath::Direct) => &[CapturePath::Direct],
+        (_, CapturePath::Copy) => &[CapturePath::Copy],
     };
     for (i, path) in paths.iter().enumerate() {
         let enc = Encoder::start(cfg, *path, Arc::clone(log))?;
         match enc.frames.recv_timeout(FIRST_FRAME_TIMEOUT) {
             Ok(frame) => {
                 log(format!("streaming using the {path} capture path"));
-                return Ok((enc, frame));
+                return Ok((enc, frame, *path));
             }
             Err(_) if i + 1 < paths.len() => {
                 log(format!("no frames from the {path} path; trying the next one"));
@@ -455,6 +475,55 @@ fn start_encoder(cfg: &Config, log: &Log) -> Result<(Encoder, EncodedFrame), Str
     Err("no capture path produced video. Check the [ffmpeg] errors; \
          'ddagrab' needs ffmpeg 6.0+ and 'h264_nvenc' needs an NVIDIA driver"
         .into())
+}
+
+/// Most capture restarts allowed within `RESTART_WINDOW` before the session is ended.
+const MAX_RESTARTS: usize = 10;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+/// While the desktop is unavailable (UAC prompt, lock screen), keep retrying this long.
+const RESTART_PATIENCE: Duration = Duration::from_secs(30);
+
+struct Restarts(Vec<Instant>);
+
+impl Restarts {
+    fn new() -> Self {
+        Restarts(Vec::new())
+    }
+    /// Records a restart; false if there were too many recently.
+    fn allow(&mut self) -> bool {
+        self.0.retain(|t| t.elapsed() < RESTART_WINDOW);
+        self.0.push(Instant::now());
+        self.0.len() <= MAX_RESTARTS
+    }
+}
+
+fn restart_encoder(
+    cfg: &Config,
+    path: CapturePath,
+    log: &Log,
+    restarts: &mut Restarts,
+) -> Result<(Encoder, EncodedFrame, CapturePath), String> {
+    if !restarts.allow() {
+        return Err(format!("screen capture failed {MAX_RESTARTS} times in a minute (see the [ffmpeg] lines)"));
+    }
+    let since = Instant::now();
+    loop {
+        // Try the path that worked first; if the screen setup changed, try all of them.
+        match start_encoder(cfg, Some(path), log).or_else(|_| start_encoder(cfg, None, log)) {
+            Ok(r) => return Ok(r),
+            Err(e) if since.elapsed() > RESTART_PATIENCE => return Err(format!("screen capture could not restart: {e}")),
+            Err(_) => thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+fn send_failed(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            "the phone stopped receiving for 5 s (Wi-Fi too slow or out of range; try a lower quality)".into()
+        }
+        _ => format!("connection to the phone lost while sending: {e}"),
+    }
 }
 
 fn send_frame(ch: &mut TlsChannel, frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
