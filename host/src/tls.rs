@@ -57,9 +57,20 @@ impl TlsChannel {
     }
 
     /// Encrypts and sends `data`, blocking until it is written to the socket.
+    ///
+    /// rustls only buffers 64 KB of unsent data, and a video keyframe is often bigger, so the
+    /// data is fed in pieces with the socket drained in between.
     pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        self.conn.writer().write_all(data)?;
-        self.flush()
+        let mut rest = data;
+        while !rest.is_empty() {
+            let n = self.conn.writer().write(rest)?;
+            rest = &rest[n..];
+            self.flush()?;
+            if n == 0 && !rest.is_empty() && !self.conn.wants_write() {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "TLS connection refused more data"));
+            }
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -123,6 +123,9 @@ struct State<'a> {
     address: String,
     fingerprint: String,
     window: Option<PairingWindow>,
+    /// Capture path that worked last time, so later sessions skip paths that fail on this PC
+    /// (on hybrid-graphics laptops the direct path always fails).
+    known_path: Option<CapturePath>,
 }
 
 impl State<'_> {
@@ -188,7 +191,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
             format!("0.0.0.0:{}", cfg.port)
         }
     };
-    let mut st = State { sink, log: Arc::clone(&log), address, fingerprint: id.fingerprint(), window: None };
+    let mut st = State { sink, log: Arc::clone(&log), address, fingerprint: id.fingerprint(), window: None, known_path: None };
     sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
     log(format!(
         "settings: {} Mbit/s, {} fps, display {}, capture path {}, sound {}, control {}, clipboard {}",
@@ -326,7 +329,12 @@ fn read_hello(ch: &mut TlsChannel, devices: &mut PairedDevices, st: &mut State) 
 fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>) -> Result<SessionEnd, String> {
     let epoch = Instant::now();
     let log = Arc::clone(&st.log);
-    let (mut encoder, first, mut path) = start_encoder(cfg, None, &log)?;
+    let started = match st.known_path {
+        Some(p) => start_encoder(cfg, Some(p), &log).or_else(|_| start_encoder(cfg, None, &log)),
+        None => start_encoder(cfg, None, &log),
+    };
+    let (mut encoder, first, mut path) = started?;
+    st.known_path = Some(path);
     if let Err(e) = send_frame(&mut ch, &first, epoch) {
         return Err(send_failed(e));
     }
@@ -374,6 +382,7 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 let (enc, first, p) = restart_encoder(cfg, path, &log, &mut restarts)?;
                 encoder = enc;
                 path = p;
+                st.known_path = Some(p);
                 if let Err(e) = send_frame(&mut ch, &first, epoch) {
                     return Err(send_failed(e));
                 }
