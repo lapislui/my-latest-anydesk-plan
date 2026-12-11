@@ -1,22 +1,37 @@
-//! Phase 1 wire format, TCP, all integers big-endian.
+//! Wire format, all integers big-endian, carried inside TLS 1.3.
 //!
-//! Host -> phone, once on connect:   b"RPH1", u8 version
-//! Host -> phone, per message:       u32 payload_len, u8 flags, u64 host_time_us, payload
+//! Phone -> host, once after the TLS handshake (the "hello"):
+//!     b"RPH2", u8 kind
+//!     kind 1 (AUTH): 32-byte device token
+//!     kind 2 (PAIR): 16-byte pairing secret from the QR, 32-byte new device token,
+//!                    u8 name_len, name (UTF-8, max 64 bytes)
+//! Host -> phone reply: b"RPH2", u8 status (0 ok, 1 unknown device, 2 not in pairing mode,
+//!     3 wrong or expired pairing code, 4 bad request). Anything but 0 closes the connection.
+//! Then, host -> phone:  u32 payload_len, u8 flags, u64 host_time_us, payload
 //!     flags bit 0 = keyframe, bit 1 = pong (payload = the 8-byte time the phone sent)
-//! Phone -> host:                     u8 kind (1 = ping), u64 phone_time_us
-//!
-//! Phase 3 replaces TCP with encrypted QUIC; this format only has to survive Phase 1 and 2.
+//! Phone -> host:        u8 kind (1 = ping), u64 phone_time_us
 
-pub const MAGIC: &[u8; 4] = b"RPH1";
-pub const VERSION: u8 = 1;
+pub const MAGIC: &[u8; 4] = b"RPH2";
+pub const HELLO_AUTH: u8 = 1;
+pub const HELLO_PAIR: u8 = 2;
+pub const TOKEN_LEN: usize = 32;
+pub const SECRET_LEN: usize = 16;
+pub const MAX_NAME_LEN: usize = 64;
+
+pub const STATUS_OK: u8 = 0;
+pub const STATUS_UNKNOWN_DEVICE: u8 = 1;
+pub const STATUS_NOT_PAIRING: u8 = 2;
+pub const STATUS_BAD_CODE: u8 = 3;
+pub const STATUS_BAD_REQUEST: u8 = 4;
+
 pub const FLAG_KEYFRAME: u8 = 1;
 pub const FLAG_PONG: u8 = 2;
 pub const MSG_PING: u8 = 1;
 pub const PING_LEN: usize = 9;
 
-pub fn handshake() -> Vec<u8> {
+pub fn reply(status: u8) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
-    v.push(VERSION);
+    v.push(status);
     v
 }
 
@@ -29,14 +44,22 @@ pub fn encode_message(flags: u8, host_time_us: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Returns the phone's timestamp if `buf` is a ping.
-pub fn parse_ping(buf: &[u8; PING_LEN]) -> Option<[u8; 8]> {
-    if buf[0] != MSG_PING {
-        return None;
+/// Takes every complete 9-byte ping from the front of `buf` and returns their timestamps.
+/// Unknown message kinds are skipped. Incomplete trailing bytes stay in `buf`.
+pub fn drain_pings(buf: &mut Vec<u8>) -> Vec<[u8; 8]> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    while buf.len() - used >= PING_LEN {
+        let msg = &buf[used..used + PING_LEN];
+        if msg[0] == MSG_PING {
+            let mut t = [0u8; 8];
+            t.copy_from_slice(&msg[1..]);
+            out.push(t);
+        }
+        used += PING_LEN;
     }
-    let mut t = [0u8; 8];
-    t.copy_from_slice(&buf[1..]);
-    Some(t)
+    buf.drain(..used);
+    out
 }
 
 #[cfg(test)]
@@ -50,12 +73,16 @@ mod tests {
     }
 
     #[test]
-    fn ping_roundtrip() {
-        let mut b = [0u8; PING_LEN];
-        b[0] = MSG_PING;
-        b[8] = 42;
-        assert_eq!(parse_ping(&b).unwrap()[7], 42);
-        b[0] = 7;
-        assert!(parse_ping(&b).is_none());
+    fn pings_are_drained_and_partials_kept() {
+        let mut b = vec![1, 0, 0, 0, 0, 0, 0, 0, 42, 1, 0, 0];
+        let p = drain_pings(&mut b);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0][7], 42);
+        assert_eq!(b, vec![1, 0, 0]);
+    }
+
+    #[test]
+    fn reply_layout() {
+        assert_eq!(reply(STATUS_BAD_CODE), b"RPH2\x03".to_vec());
     }
 }

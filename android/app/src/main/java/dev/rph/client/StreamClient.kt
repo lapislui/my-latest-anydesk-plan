@@ -14,7 +14,15 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -28,10 +36,15 @@ import java.util.concurrent.atomic.AtomicLong
 class StreamClient(
     private val host: String,
     private val port: Int,
+    private val target: Target,
     private val surface: Surface,
     private val listener: Listener,
 ) {
+    /** Where to connect, which host key to accept, and what to say after the handshake. */
+    class Target(val address: String, val fingerprint: String, val hello: ByteArray)
+
     interface Listener {
+        fun onAuthenticated()
         fun onStats(text: String)
         fun onVideoSize(width: Int, height: Int)
         fun onDisconnected(reason: String)
@@ -69,21 +82,44 @@ class StreamClient(
 
     private fun networkLoop() {
         try {
-            val s = Socket()
-            socket = s
-            s.tcpNoDelay = true
-            s.receiveBufferSize = 1 shl 20
+            val plain = Socket()
+            plain.tcpNoDelay = true
+            plain.receiveBufferSize = 1 shl 20
+            socket = plain
             listener.onStats("Connecting to $host:$port…")
-            s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
-            val output = DataOutputStream(s.getOutputStream())
+            plain.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            plain.soTimeout = HELLO_TIMEOUT_MS
+
+            // TLS 1.3, accepting only the host key we pinned at pairing time.
+            val tls = pinnedSocketFactory(target.fingerprint)
+                .createSocket(plain, host, port, true) as SSLSocket
+            tls.enabledProtocols = arrayOf("TLSv1.3")
+            socket = tls
+            try {
+                tls.startHandshake()
+            } catch (e: SSLException) {
+                throw IOException("this PC's security key does not match the paired one. " +
+                    "If you reinstalled the host, unpair and pair again.", e)
+            }
+
+            val input = DataInputStream(BufferedInputStream(tls.inputStream, 1 shl 16))
+            val output = DataOutputStream(tls.outputStream)
+            output.write(target.hello)
+            output.flush()
 
             val magic = ByteArray(4)
             input.readFully(magic)
-            val version = input.readUnsignedByte()
-            if (String(magic, Charsets.US_ASCII) != "RPH1" || version != 1) {
-                throw IOException("not a Remote Play host (or wrong version)")
+            val status = input.readUnsignedByte()
+            if (String(magic, Charsets.US_ASCII) != "RPH2") throw IOException("not a Remote Play host (or an older version)")
+            when (status) {
+                0 -> {}
+                1 -> throw IOException("the PC doesn't know this phone. Unpair and pair again.")
+                2 -> throw IOException("the PC isn't in pairing mode. Start the host with --pair and scan the new QR code.")
+                3 -> throw IOException("pairing code is wrong or expired (codes last 5 minutes). Scan the new QR code.")
+                else -> throw IOException("the PC rejected the request (status $status)")
             }
+            tls.soTimeout = 0
+            listener.onAuthenticated()
             listener.onStats("Connected, waiting for video…")
             threads += Thread({ pingLoop(output) }, "rph-ping").apply { start() }
 
@@ -283,6 +319,7 @@ class StreamClient(
         private const val TAG = "RemotePlay"
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val CONNECT_TIMEOUT_MS = 5000
+        private const val HELLO_TIMEOUT_MS = 10_000
         private const val INPUT_TIMEOUT_US = 10_000L
         private const val OUTPUT_TIMEOUT_US = 10_000L
         private const val MAX_FRAME_BYTES = 16 shl 20
@@ -291,6 +328,40 @@ class StreamClient(
         private const val MSG_PING = 1
 
         private fun nowUs(): Long = System.nanoTime() / 1000
+
+        fun authHello(token: ByteArray): ByteArray =
+            "RPH2".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + token
+
+        fun pairHello(secret: ByteArray, token: ByteArray, deviceName: String): ByteArray {
+            val name = deviceName.toByteArray(Charsets.UTF_8).let { if (it.size > 64) it.copyOf(64) else it }
+            return "RPH2".toByteArray(Charsets.US_ASCII) + byteArrayOf(2) + secret + token +
+                byteArrayOf(name.size.toByte()) + name
+        }
+
+        /**
+         * Trusts exactly one certificate: the one whose SHA-256 matches [fingerprintHex].
+         * No certificate authorities are involved, so nobody can impersonate the PC
+         * even with a "valid" certificate.
+         */
+        fun pinnedSocketFactory(fingerprintHex: String): SSLSocketFactory {
+            val pinned = fingerprintHex.lowercase()
+            val trust = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                    throw CertificateException("client certificates are not used")
+                }
+
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                    if (chain.isEmpty()) throw CertificateException("no certificate")
+                    val actual = bytesToHex(MessageDigest.getInstance("SHA-256").digest(chain[0].encoded))
+                    if (!MessageDigest.isEqual(actual.toByteArray(), pinned.toByteArray())) {
+                        throw CertificateException("host key mismatch")
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            return SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
+        }
 
         /** Returns (start, endExclusive) of each NAL payload, start codes excluded. */
         fun splitAnnexB(data: ByteArray, length: Int): List<Pair<Int, Int>> {

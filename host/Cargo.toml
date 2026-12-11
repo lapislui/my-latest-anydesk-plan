@@ -1,11 +1,16 @@
 [package]
 name = "rph-host"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Phase 1 host: captures the Windows desktop, encodes H.264 on the GPU, streams it to the Android app over the LAN"
+description = "Remote Play host: captures the Windows desktop, encodes H.264 on the GPU, streams it to the paired Android app over TLS 1.3"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+# ring instead of the default aws-lc-rs: builds on Windows without CMake or NASM.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = "0.17"
+qrcode = { version = "0.15", default-features = false }
 
 [profile.release]
 opt-level = 3

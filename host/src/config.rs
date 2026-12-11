@@ -34,6 +34,14 @@ pub struct Config {
     pub fps: u32,
     pub display: u32,
     pub path: CapturePath,
+    /// Open a 5-minute pairing window and show the QR code.
+    pub pair: bool,
+    /// Forget every paired phone, then exit.
+    pub unpair_all: bool,
+    /// Internal: run elevated to install the firewall rule, then exit.
+    pub setup_firewall: bool,
+    /// Skip the firewall check on startup.
+    pub no_firewall: bool,
 }
 
 impl Default for Config {
@@ -45,6 +53,10 @@ impl Default for Config {
             fps: 60,
             display: 0,
             path: CapturePath::Auto,
+            pair: false,
+            unpair_all: false,
+            setup_firewall: false,
+            no_firewall: false,
         }
     }
 }
@@ -62,14 +74,22 @@ OPTIONS:
     --fps <N>           Capture frame rate               [default: 60]
     --display <N>       Monitor index (0 = first)        [default: 0]
     --path <MODE>       auto | direct | copy             [default: auto]
+    --pair              Show a QR code to pair a phone (valid 5 minutes)
+    --unpair-all        Forget all paired phones and exit
+    --no-firewall       Don't check or add the Windows Firewall rule
     -h, --help          Show this help
 ";
 
 pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, String> {
     let mut cfg = Config::default();
     while let Some(flag) = args.next() {
-        if flag == "-h" || flag == "--help" {
-            return Err(String::new());
+        match flag.as_str() {
+            "-h" | "--help" => return Err(String::new()),
+            "--pair" => { cfg.pair = true; continue; }
+            "--unpair-all" => { cfg.unpair_all = true; continue; }
+            "--setup-firewall" => { cfg.setup_firewall = true; continue; }
+            "--no-firewall" => { cfg.no_firewall = true; continue; }
+            _ => {}
         }
         let value = args
             .next()
@@ -128,6 +148,13 @@ mod tests {
         assert_eq!(c.display, 1);
         assert_eq!(c.path, CapturePath::Copy);
         assert_eq!(c.ffmpeg, "C:\\ff\\ffmpeg.exe");
+    }
+
+    #[test]
+    fn switches() {
+        let c = parse(&["--pair", "--port", "5000", "--no-firewall"]).unwrap();
+        assert!(c.pair && c.no_firewall && !c.unpair_all);
+        assert_eq!(c.port, 5000);
     }
 
     #[test]

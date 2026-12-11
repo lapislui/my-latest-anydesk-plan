@@ -11,8 +11,8 @@ android {
         applicationId = "dev.rph.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -28,4 +28,9 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+dependencies {
+    // Google's QR scanner UI from Play services: no camera permission needed in our app.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }

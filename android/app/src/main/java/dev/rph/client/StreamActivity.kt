@@ -21,6 +21,7 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, StreamClient.Listener
     private lateinit var statsText: TextView
     private lateinit var root: FrameLayout
     private var client: StreamClient? = null
+    @Volatile private var pendingPair: PairedHost? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,9 +48,26 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, StreamClient.Listener
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        val host = intent.getStringExtra(EXTRA_HOST) ?: run { finish(); return }
-        val port = intent.getIntExtra(EXTRA_PORT, MainActivity.DEFAULT_PORT)
-        client = StreamClient(host, port, holder.surface, this).also { it.start() }
+        val link = intent.getStringExtra(EXTRA_PAIR_LINK)
+        val target: StreamClient.Target
+        if (link != null) {
+            val invite = PairingInvite.parse(link) ?: run { finish(); return }
+            val token = PairingStore.newToken()
+            pendingPair = PairedHost(invite.address, invite.fingerprint, invite.hostName, token)
+            target = StreamClient.Target(invite.address, invite.fingerprint,
+                StreamClient.pairHello(invite.secret, token, Build.MODEL ?: "Android phone"))
+        } else {
+            val host = PairingStore.load(this) ?: run { finish(); return }
+            target = StreamClient.Target(host.address, host.fingerprint, StreamClient.authHello(host.token))
+        }
+        val (h, port) = MainActivity.parseAddress(target.address) ?: run { finish(); return }
+        client = StreamClient(h, port, target, holder.surface, this).also { it.start() }
+    }
+
+    override fun onAuthenticated() {
+        // Pairing succeeded: keep the host's pinned key and our token for next time.
+        pendingPair?.let { PairingStore.save(this, it) }
+        pendingPair = null
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -98,7 +116,6 @@ class StreamActivity : Activity(), SurfaceHolder.Callback, StreamClient.Listener
     }
 
     companion object {
-        const val EXTRA_HOST = "host"
-        const val EXTRA_PORT = "port"
+        const val EXTRA_PAIR_LINK = "pair_link"
     }
 }
