@@ -76,6 +76,25 @@ impl PairedDevices {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Names in pairing order (index = position for `remove`).
+    pub fn names(&self) -> Vec<String> {
+        self.entries.iter().map(|(_, n)| n.clone()).collect()
+    }
+
+    /// Forgets one phone. Returns false if `index` is out of range.
+    pub fn remove(&mut self, index: usize) -> io::Result<bool> {
+        if index >= self.entries.len() {
+            return Ok(false);
+        }
+        self.entries.remove(index);
+        self.save()?;
+        Ok(true)
+    }
+
     /// Returns the phone's name if `token` belongs to a paired phone.
     pub fn find(&self, token: &[u8]) -> Option<&str> {
         let h = hex(digest(&SHA256, token).as_ref());
@@ -194,6 +213,15 @@ mod tests {
         assert_eq!(p.find(&[8u8; 32]), None);
         let raw = fs::read_to_string(d.join("paired.txt")).unwrap();
         assert!(!raw.contains("0707"), "token itself must not be stored");
+
+        let mut p = PairedDevices::load(&d).unwrap();
+        p.add(&[9u8; 32], "Tablet").unwrap();
+        assert_eq!(p.names(), vec!["Galaxy A31", "Tablet"]);
+        assert!(p.remove(0).unwrap());
+        assert!(!p.remove(5).unwrap());
+        let p = PairedDevices::load(&d).unwrap();
+        assert_eq!(p.names(), vec!["Tablet"]);
+        assert_eq!(p.find(&[7u8; 32]), None);
     }
 
     #[test]

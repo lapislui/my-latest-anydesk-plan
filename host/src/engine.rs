@@ -1,0 +1,514 @@
+//! The host engine: listens for paired phones, and for each session streams video and sound
+//! and applies the phone's input and clipboard. Runs on its own thread; the console host and
+//! the PC app both drive it with `Command`s and watch it through `Event`s.
+
+use std::io;
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rustls::ServerConfig;
+
+use crate::audio::{self, AudioCapture};
+use crate::clipboard::ClipboardSync;
+use crate::config::{CapturePath, Config};
+use crate::encoder::Encoder;
+use crate::flv::EncodedFrame;
+use crate::identity::{self, HostIdentity, PairedDevices};
+use crate::input::Injector;
+use crate::pairing::{self, PairingWindow};
+use crate::protocol::{self, InMsg};
+use crate::tls::{self, TlsChannel};
+use crate::{firewall, Log};
+
+/// How long to wait for ffmpeg's first frame before trying the next capture path.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
+/// If no frame arrives for this long mid-stream, the encoder is treated as dead.
+const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// A connecting device must finish TLS and say who it is within this time.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// If the phone stops reading for this long, drop it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause after a rejected device, which slows down anyone guessing.
+const REJECT_DELAY: Duration = Duration::from_secs(1);
+/// How often the idle listener checks for commands.
+const IDLE_TICK: Duration = Duration::from_millis(50);
+/// How long the stream loop waits for a video frame before servicing sound, input and commands.
+const STREAM_TICK: Duration = Duration::from_millis(2);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Ready for phones at `address` (LAN IP:port).
+    Listening { address: String, fingerprint: String },
+    /// A phone can pair by scanning `link` as a QR code, until `expires_in` runs out.
+    PairingOpen { link: String, expires_in: Duration },
+    PairingClosed,
+    Paired { name: String },
+    Connected { name: String, peer: String },
+    Disconnected { name: String, error: Option<String> },
+    /// Sent every 5 s while streaming.
+    Stats { fps: f64, mbps: f64 },
+    Log(String),
+    /// The engine thread has ended.
+    Stopped { error: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    OpenPairing,
+    ClosePairing,
+    /// End the current phone session (the listener keeps running).
+    Disconnect,
+    /// End everything; the engine thread exits.
+    Stop,
+}
+
+pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
+
+pub struct Engine {
+    tx: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    pub fn start(cfg: Config, sink: impl Fn(Event) + Send + Sync + 'static) -> Engine {
+        let sink: Sink = Arc::new(sink);
+        let (tx, rx) = channel();
+        let thread = thread::Builder::new()
+            .name("engine".into())
+            .spawn(move || {
+                let result = run(&cfg, &sink, &rx);
+                sink(Event::Stopped { error: result.err() });
+            })
+            .expect("spawn engine thread");
+        Engine { tx, thread: Some(thread) }
+    }
+
+    pub fn send(&self, cmd: Command) {
+        let _ = self.tx.send(cmd);
+    }
+
+    /// Asks the engine to stop and waits for it.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    /// Waits for the engine thread to end on its own (console host).
+    pub fn wait(mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(Command::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Listener-side state shared by the idle loop and the stream loop.
+struct State<'a> {
+    sink: &'a Sink,
+    log: Log,
+    address: String,
+    fingerprint: String,
+    window: Option<PairingWindow>,
+}
+
+impl State<'_> {
+    fn open_pairing(&mut self) {
+        match PairingWindow::open() {
+            Ok(w) => {
+                let link = w.link(&self.address, &self.fingerprint, &host_name());
+                self.window = Some(w);
+                (self.sink)(Event::PairingOpen { link, expires_in: pairing::WINDOW });
+            }
+            Err(e) => (self.log)(format!("could not open pairing: {e}")),
+        }
+    }
+
+    fn close_pairing(&mut self) {
+        if self.window.take().is_some() {
+            (self.sink)(Event::PairingClosed);
+        }
+    }
+
+    fn tick(&mut self) {
+        if self.window.as_ref().is_some_and(|w| !w.is_open()) {
+            self.close_pairing();
+        }
+    }
+
+    /// Handles a command that does not end a session. Returns it back if it does.
+    fn command(&mut self, cmd: Command) -> Option<Command> {
+        match cmd {
+            Command::OpenPairing => self.open_pairing(),
+            Command::ClosePairing => self.close_pairing(),
+            other => return Some(other),
+        }
+        None
+    }
+}
+
+enum SessionEnd {
+    PhoneLeft,
+    Disconnect,
+    Stop,
+}
+
+fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String> {
+    let log: Log = {
+        let s = Arc::clone(sink);
+        Arc::new(move |m| s(Event::Log(m)))
+    };
+    let dir = identity::data_dir();
+    let id = HostIdentity::load_or_create(&dir).map_err(|e| format!("host identity in {}: {e}", dir.display()))?;
+    let tls_cfg = tls::server_config(&id)?;
+    if !cfg.no_firewall {
+        firewall::ensure(cfg.port, &*log);
+    }
+
+    let listener = TcpListener::bind(("0.0.0.0", cfg.port))
+        .map_err(|e| format!("cannot listen on port {} (is Remote Play already running?): {e}", cfg.port))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let address = match lan_ip() {
+        Some(ip) => format!("{ip}:{}", cfg.port),
+        None => {
+            log("could not detect this PC's home-network address; run 'ipconfig' to find it".into());
+            format!("0.0.0.0:{}", cfg.port)
+        }
+    };
+    let mut st = State { sink, log: Arc::clone(&log), address, fingerprint: id.fingerprint(), window: None };
+    sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
+    log(format!(
+        "settings: {} Mbit/s, {} fps, display {}, capture path {}, sound {}, control {}, clipboard {}",
+        cfg.bitrate_mbps,
+        cfg.fps,
+        cfg.display,
+        cfg.path,
+        on_off(!cfg.no_audio),
+        on_off(!cfg.no_input),
+        on_off(!cfg.no_clipboard)
+    ));
+
+    let paired = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
+    if cfg.pair || paired.is_empty() {
+        st.open_pairing();
+    }
+
+    loop {
+        match cmds.recv_timeout(IDLE_TICK) {
+            Ok(cmd) => {
+                if let Some(Command::Stop) = st.command(cmd) {
+                    return Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        st.tick();
+
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => {
+                log(format!("failed to accept a connection: {e}"));
+                continue;
+            }
+        };
+        let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
+        // Re-read every time: the PC app may have removed a phone.
+        let mut devices = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
+        match admit(stream, &tls_cfg, &mut devices, &mut st) {
+            Ok((ch, name)) => {
+                sink(Event::Connected { name: name.clone(), peer });
+                let end = serve(ch, cfg, &mut st, cmds);
+                let error = end.as_ref().err().cloned();
+                sink(Event::Disconnected { name, error });
+                if let Ok(SessionEnd::Stop) = end {
+                    return Ok(());
+                }
+            }
+            Err(e) => log(format!("rejected connection from {peer}: {e}")),
+        }
+    }
+}
+
+/// TLS handshake + hello. Returns the channel and the phone's name if it may stream.
+fn admit(
+    stream: TcpStream,
+    tls_cfg: &Arc<ServerConfig>,
+    devices: &mut PairedDevices,
+    st: &mut State,
+) -> Result<(TlsChannel, String), String> {
+    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(HELLO_TIMEOUT)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
+    let mut ch = TlsChannel::accept(stream, Arc::clone(tls_cfg)).map_err(|e| format!("TLS handshake failed: {e}"))?;
+
+    let (status, name) = read_hello(&mut ch, devices, st)?;
+    ch.send(&protocol::reply(status)).map_err(|e| format!("reply failed: {e}"))?;
+    if status != protocol::STATUS_OK {
+        ch.close();
+        thread::sleep(REJECT_DELAY);
+        let why = match status {
+            protocol::STATUS_UNKNOWN_DEVICE => "not a paired phone (open pairing to add it)",
+            protocol::STATUS_NOT_PAIRING => "tried to pair, but pairing is closed",
+            protocol::STATUS_BAD_CODE => "wrong or expired pairing code",
+            _ => "malformed request (is the phone app up to date?)",
+        };
+        return Err(why.into());
+    }
+    ch.socket().set_read_timeout(None).map_err(|e| e.to_string())?;
+    Ok((ch, name))
+}
+
+fn read_hello(ch: &mut TlsChannel, devices: &mut PairedDevices, st: &mut State) -> Result<(u8, String), String> {
+    let io = |e: io::Error| format!("hello: {e}");
+    let mut head = [0u8; 5];
+    ch.read_exact(&mut head).map_err(io)?;
+    if &head[..4] != protocol::MAGIC {
+        return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+    }
+    match head[4] {
+        protocol::HELLO_AUTH => {
+            let mut token = [0u8; protocol::TOKEN_LEN];
+            ch.read_exact(&mut token).map_err(io)?;
+            Ok(match devices.find(&token) {
+                Some(name) => (protocol::STATUS_OK, name.to_string()),
+                None => (protocol::STATUS_UNKNOWN_DEVICE, String::new()),
+            })
+        }
+        protocol::HELLO_PAIR => {
+            let mut secret = [0u8; protocol::SECRET_LEN];
+            let mut token = [0u8; protocol::TOKEN_LEN];
+            let mut len = [0u8; 1];
+            ch.read_exact(&mut secret).map_err(io)?;
+            ch.read_exact(&mut token).map_err(io)?;
+            ch.read_exact(&mut len).map_err(io)?;
+            if len[0] as usize > protocol::MAX_NAME_LEN {
+                return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+            }
+            let mut name = vec![0u8; len[0] as usize];
+            ch.read_exact(&mut name).map_err(io)?;
+            let name = String::from_utf8_lossy(&name).to_string();
+
+            let Some(w) = st.window.as_ref().filter(|w| w.is_open()) else {
+                return Ok((protocol::STATUS_NOT_PAIRING, String::new()));
+            };
+            if !w.matches(&secret) {
+                return Ok((protocol::STATUS_BAD_CODE, String::new()));
+            }
+            if token.iter().all(|b| *b == 0) {
+                return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+            }
+            devices.add(&token, &name).map_err(|e| format!("could not save paired phone: {e}"))?;
+            let saved = devices.names().last().cloned().unwrap_or(name);
+            (st.sink)(Event::Paired { name: saved.clone() });
+            st.close_pairing(); // single use
+            Ok((protocol::STATUS_OK, saved))
+        }
+        _ => Ok((protocol::STATUS_BAD_REQUEST, String::new())),
+    }
+}
+
+fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>) -> Result<SessionEnd, String> {
+    let epoch = Instant::now();
+    let log = Arc::clone(&st.log);
+    let (encoder, first) = start_encoder(cfg, &log)?;
+    if send_frame(&mut ch, &first, epoch).is_err() {
+        return Ok(SessionEnd::PhoneLeft);
+    }
+
+    let audio = (!cfg.no_audio).then(|| {
+        let l = Arc::clone(&log);
+        AudioCapture::start(move |m| l(m))
+    });
+    let clip = (!cfg.no_clipboard).then(|| {
+        let l = Arc::clone(&log);
+        ClipboardSync::start(move |m| l(m))
+    });
+    // Dropped when this function returns, which releases any key or button still held.
+    let mut injector = Injector::new();
+
+    let mut inbox = Vec::new();
+    let mut stats = Stats::new();
+    stats.add(&first);
+    let mut last_frame = Instant::now();
+    let gone = Ok(SessionEnd::PhoneLeft);
+
+    loop {
+        match encoder.frames.recv_timeout(STREAM_TICK) {
+            Ok(frame) => {
+                if send_frame(&mut ch, &frame, epoch).is_err() {
+                    return gone;
+                }
+                last_frame = Instant::now();
+                stats.add(&frame);
+                if let Some((fps, mbps)) = stats.take_if_due() {
+                    (st.sink)(Event::Stats { fps, mbps });
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if last_frame.elapsed() > STALL_TIMEOUT {
+                    return Err("video encoder stalled: no frames for 3 s (see the [ffmpeg] lines)".into());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err("ffmpeg stopped (see the [ffmpeg] lines)".into()),
+        }
+
+        if let Some(a) = &audio {
+            while let Ok(pcm) = a.packets.try_recv() {
+                let payload = protocol::audio_payload(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
+                if ch.send(&protocol::encode_message(protocol::TYPE_AUDIO, now_us(epoch), &payload)).is_err() {
+                    return gone;
+                }
+            }
+        }
+        if let Some(c) = &clip {
+            while let Ok(text) = c.to_phone.try_recv() {
+                let msg = protocol::encode_message(protocol::TYPE_CLIPBOARD, now_us(epoch), text.as_bytes());
+                if ch.send(&msg).is_err() {
+                    return gone;
+                }
+            }
+        }
+
+        match ch.poll_read(&mut inbox) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return gone,
+        }
+        for msg in protocol::drain_messages(&mut inbox) {
+            match msg {
+                InMsg::Ping(t) => {
+                    if ch.send(&protocol::encode_message(protocol::TYPE_PONG, now_us(epoch), &t)).is_err() {
+                        return gone;
+                    }
+                }
+                InMsg::Clipboard(text) => {
+                    if let Some(c) = &clip {
+                        c.set_from_phone(text);
+                    }
+                }
+                InMsg::Unknown(_) => {}
+                input => {
+                    if !cfg.no_input {
+                        injector.handle(&input);
+                    }
+                }
+            }
+        }
+        if inbox.len() > protocol::MAX_IN_PAYLOAD + 3 {
+            return Err("phone sent an oversized message".into());
+        }
+
+        match cmds.try_recv() {
+            Ok(cmd) => match st.command(cmd) {
+                Some(Command::Disconnect) => {
+                    ch.close();
+                    return Ok(SessionEnd::Disconnect);
+                }
+                Some(Command::Stop) => {
+                    ch.close();
+                    return Ok(SessionEnd::Stop);
+                }
+                _ => {}
+            },
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return Ok(SessionEnd::Stop),
+        }
+        st.tick();
+    }
+}
+
+/// Tries each capture path in turn and returns the first that produces a frame.
+fn start_encoder(cfg: &Config, log: &Log) -> Result<(Encoder, EncodedFrame), String> {
+    let paths: &[CapturePath] = match cfg.path {
+        CapturePath::Auto => &[CapturePath::Direct, CapturePath::Copy],
+        CapturePath::Direct => &[CapturePath::Direct],
+        CapturePath::Copy => &[CapturePath::Copy],
+    };
+    for (i, path) in paths.iter().enumerate() {
+        let enc = Encoder::start(cfg, *path, Arc::clone(log))?;
+        match enc.frames.recv_timeout(FIRST_FRAME_TIMEOUT) {
+            Ok(frame) => {
+                log(format!("streaming using the {path} capture path"));
+                return Ok((enc, frame));
+            }
+            Err(_) if i + 1 < paths.len() => {
+                log(format!("no frames from the {path} path; trying the next one"));
+            }
+            Err(_) => {}
+        }
+    }
+    Err("no capture path produced video. Check the [ffmpeg] errors; \
+         'ddagrab' needs ffmpeg 6.0+ and 'h264_nvenc' needs an NVIDIA driver"
+        .into())
+}
+
+fn send_frame(ch: &mut TlsChannel, frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
+    let kind = if frame.keyframe { protocol::TYPE_KEYFRAME } else { protocol::TYPE_VIDEO };
+    ch.send(&protocol::encode_message(kind, now_us(epoch), &frame.data))
+}
+
+fn now_us(epoch: Instant) -> u64 {
+    epoch.elapsed().as_micros() as u64
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "PC".into())
+}
+
+/// Finds the address other LAN devices use to reach this PC. Connecting a UDP socket sends
+/// no packets; it only asks the OS which local interface would route there.
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:9").ok()?; // TEST-NET-1, never actually contacted
+    Some(sock.local_addr().ok()?.ip())
+}
+
+struct Stats {
+    since: Instant,
+    frames: u32,
+    bytes: usize,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Stats { since: Instant::now(), frames: 0, bytes: 0 }
+    }
+    fn add(&mut self, f: &EncodedFrame) {
+        self.frames += 1;
+        self.bytes += f.data.len();
+    }
+    fn take_if_due(&mut self) -> Option<(f64, f64)> {
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return None;
+        }
+        let r = (self.frames as f64 / secs, self.bytes as f64 * 8.0 / secs / 1e6);
+        *self = Stats::new();
+        Some(r)
+    }
+}

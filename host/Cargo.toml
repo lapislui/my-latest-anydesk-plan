@@ -1,8 +1,8 @@
 [package]
 name = "rph-host"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Remote Play host: captures the Windows desktop, encodes H.264 on the GPU, streams it to the paired Android app over TLS 1.3"
+description = "Remote Play host: streams the Windows desktop and sound to the paired Android app over TLS 1.3 and applies its mouse, keyboard and clipboard"
 license = "GPL-3.0-or-later"
 
 [dependencies]
@@ -11,6 +11,19 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = "0.17"
 qrcode = { version = "0.15", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+wasapi = "0.28"
+arboard = { version = "3.7", default-features = false }
+
+[lib]
+name = "rph_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rph-host"
+path = "src/main.rs"
 
 [profile.release]
 opt-level = 3

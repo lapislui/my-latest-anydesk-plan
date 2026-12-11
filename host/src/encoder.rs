@@ -1,16 +1,18 @@
 //! Runs ffmpeg to capture the screen (DXGI Desktop Duplication via the `ddagrab` filter) and
 //! encode it with NVENC, then streams the encoded frames back through a channel.
 //!
-//! Phase 1 uses ffmpeg as a stepping stone so we can measure the phone side first. Later
-//! phases replace it with native capture + NVENC calls in Rust.
+//! ffmpeg is a stepping stone; a later phase replaces it with native capture + NVENC calls.
 
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
 use std::thread;
 
 use crate::config::{CapturePath, Config};
 use crate::flv::{EncodedFrame, FlvReader};
+use crate::Log;
 
 pub struct Encoder {
     child: Child,
@@ -19,27 +21,31 @@ pub struct Encoder {
 
 impl Encoder {
     /// Starts ffmpeg for one capture path (`Direct` or `Copy`, never `Auto`).
-    pub fn start(cfg: &Config, path: CapturePath) -> Result<Encoder, String> {
+    pub fn start(cfg: &Config, path: CapturePath, log: Log) -> Result<Encoder, String> {
         let args = ffmpeg_args(cfg, path);
-        println!("[host] starting ffmpeg ({path} path)");
-        let mut child = Command::new(&cfg.ffmpeg)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "could not start ffmpeg at '{}': {e}. Install a full Windows build \
-                     (gyan.dev 'full' or BtbN 'gpl'), add it to PATH, or pass --ffmpeg <path>",
-                    cfg.ffmpeg
-                )
-            })?;
+        let exe = resolve_ffmpeg(&cfg.ffmpeg);
+        log(format!("starting ffmpeg ({path} path)"));
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console window from the PC app
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "could not start ffmpeg at '{}': {e}. Put ffmpeg.exe next to this program, \
+                 add it to PATH, or set its path in settings (--ffmpeg <path>)",
+                exe.display()
+            )
+        })?;
 
         let stderr = child.stderr.take().expect("stderr is piped");
+        let err_log = Arc::clone(&log);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("[ffmpeg] {line}");
+                err_log(format!("[ffmpeg] {line}"));
             }
         });
 
@@ -50,7 +56,7 @@ impl Encoder {
             let mut reader = match FlvReader::new(BufReader::with_capacity(1 << 20, stdout)) {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("[host] ffmpeg produced no usable output: {e}");
+                    log(format!("ffmpeg produced no usable output: {e}"));
                     return;
                 }
             };
@@ -62,11 +68,11 @@ impl Encoder {
                         }
                     }
                     Ok(None) => {
-                        eprintln!("[host] ffmpeg stream ended");
+                        log("ffmpeg stream ended".into());
                         return;
                     }
                     Err(e) => {
-                        eprintln!("[host] error reading ffmpeg output: {e}");
+                        log(format!("error reading ffmpeg output: {e}"));
                         return;
                     }
                 }
@@ -75,6 +81,22 @@ impl Encoder {
 
         Ok(Encoder { child, frames: rx })
     }
+}
+
+/// Uses an ffmpeg.exe shipped next to this program (the PC app bundles one) unless the
+/// user named a specific path.
+pub fn resolve_ffmpeg(configured: &str) -> PathBuf {
+    if configured == "ffmpeg" || configured.is_empty() {
+        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            let bundled = dir.join(name);
+            if bundled.is_file() {
+                return bundled;
+            }
+        }
+        return PathBuf::from("ffmpeg");
+    }
+    PathBuf::from(configured)
 }
 
 impl Drop for Encoder {

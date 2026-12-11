@@ -14,9 +14,12 @@ mod imp {
     use std::process::{Command, Stdio};
 
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no flashing console from the PC app
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
             .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
     }
 
@@ -113,20 +116,20 @@ mod imp {
 
 pub use imp::install;
 
-/// Called on normal startup. Never fatal: prints what to do if something is off.
-pub fn ensure(port: u16) {
+/// Called on normal startup. Never fatal: reports what to do through `log` if something is off.
+pub fn ensure(port: u16, log: &dyn Fn(String)) {
     if !imp::rule_ok(port) {
-        println!("[host] adding the firewall rule: click Yes on the Windows prompt");
+        log("adding the firewall rule: click Yes on the Windows prompt".into());
         match imp::request_install(port) {
-            Ok(()) if imp::rule_ok(port) => println!("[host] firewall rule added (this program, Private networks, home network only)"),
-            Ok(()) => eprintln!("[host] firewall rule could not be confirmed; if the phone cannot connect, restart the host"),
-            Err(e) => eprintln!("[host] firewall rule not added ({e}); the phone may not be able to connect. Restart the host to try again"),
+            Ok(()) if imp::rule_ok(port) => log("firewall rule added (this program, Private networks, home network only)".into()),
+            Ok(()) => log("warning: firewall rule could not be confirmed; if the phone cannot connect, restart Remote Play".into()),
+            Err(e) => log(format!("warning: firewall rule not added ({e}); the phone may not be able to connect. Restart Remote Play to try again")),
         }
     }
     for name in imp::public_networks() {
-        eprintln!(
-            "[host] warning: Windows treats network '{name}' as Public, so the phone cannot connect over it. \
+        log(format!(
+            "warning: Windows treats network '{name}' as Public, so the phone cannot connect over it. \
              Fix: Settings > Network & internet > Wi-Fi > {name} > Network profile type > Private"
-        );
+        ));
     }
 }

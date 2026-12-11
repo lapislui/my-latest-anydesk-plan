@@ -1,4 +1,4 @@
-//! Command-line settings for the host. Plain std parsing keeps Phase 1 free of dependencies.
+//! Host settings, from the command line (console host) or the PC app's settings screen.
 
 use std::fmt;
 
@@ -42,6 +42,12 @@ pub struct Config {
     pub setup_firewall: bool,
     /// Skip the firewall check on startup.
     pub no_firewall: bool,
+    /// Don't send PC sound to the phone.
+    pub no_audio: bool,
+    /// Don't let the phone control the mouse and keyboard (view only).
+    pub no_input: bool,
+    /// Don't sync the clipboard.
+    pub no_clipboard: bool,
 }
 
 impl Default for Config {
@@ -57,12 +63,15 @@ impl Default for Config {
             unpair_all: false,
             setup_firewall: false,
             no_firewall: false,
+            no_audio: false,
+            no_input: false,
+            no_clipboard: false,
         }
     }
 }
 
 pub const USAGE: &str = "\
-rph-host: streams this PC's screen to the Android app (Phase 1, LAN only)
+rph-host: streams this PC's screen and sound to the paired Android app and lets it control the PC (home network)
 
 USAGE:
     rph-host [OPTIONS]
@@ -77,6 +86,9 @@ OPTIONS:
     --pair              Show a QR code to pair a phone (valid 5 minutes)
     --unpair-all        Forget all paired phones and exit
     --no-firewall       Don't check or add the Windows Firewall rule
+    --no-audio          Don't send PC sound
+    --no-input          View only: ignore mouse and keyboard from the phone
+    --no-clipboard      Don't sync the clipboard
     -h, --help          Show this help
 ";
 
@@ -89,6 +101,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--unpair-all" => { cfg.unpair_all = true; continue; }
             "--setup-firewall" => { cfg.setup_firewall = true; continue; }
             "--no-firewall" => { cfg.no_firewall = true; continue; }
+            "--no-audio" => { cfg.no_audio = true; continue; }
+            "--no-input" => { cfg.no_input = true; continue; }
+            "--no-clipboard" => { cfg.no_clipboard = true; continue; }
             _ => {}
         }
         let value = args
@@ -152,8 +167,9 @@ mod tests {
 
     #[test]
     fn switches() {
-        let c = parse(&["--pair", "--port", "5000", "--no-firewall"]).unwrap();
+        let c = parse(&["--pair", "--port", "5000", "--no-firewall", "--no-audio", "--no-input", "--no-clipboard"]).unwrap();
         assert!(c.pair && c.no_firewall && !c.unpair_all);
+        assert!(c.no_audio && c.no_input && c.no_clipboard);
         assert_eq!(c.port, 5000);
     }
 
