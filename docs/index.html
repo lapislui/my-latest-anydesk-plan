@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pocketrig: your gaming PC, on your phone</title>
+<meta name="description" content="Pocketrig streams your Windows PC to your Android phone: remote desktop, low-latency game streaming with sound, and a game library. Peer-to-peer, encrypted, no cloud account. Free and open source (GPL-3.0).">
+<meta property="og:title" content="Pocketrig: your gaming PC, on your phone">
+<meta property="og:description" content="Remote desktop, low-latency game streaming and a game library in one app. Peer-to-peer and encrypted. Open source.">
+<meta name="theme-color" content="#0b0d14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='14' y='4' width='36' height='56' rx='8' fill='%230b0d14' stroke='%2322e3c4' stroke-width='4'/%3E%3Cpath d='M27 22l14 10-14 10z' fill='%23a66cff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav" id="top">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top" aria-label="Pocketrig home">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 64 64"><rect x="14" y="4" width="36" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="5"/><path d="M27 22l14 10-14 10z" fill="var(--violet)"/></svg></span>
+      Pocketrig
+    </a>
+    <button class="menu-btn" aria-label="Open menu" aria-expanded="false" aria-controls="menu">
+      <span></span><span></span><span></span>
+    </button>
+    <nav id="menu">
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="#security">Security</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="#faq">FAQ</a>
+      <a class="btn btn-sm" href="#download">Get it</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<!-- HERO -->
+<section class="hero">
+  <div class="glow g1"></div><div class="glow g2"></div>
+  <div class="wrap hero-in">
+    <div class="hero-copy">
+      <p class="pill"><span class="dot live"></span> Early build · free and open source</p>
+      <h1>Your gaming PC,<br><span class="grad">in your pocket.</span></h1>
+      <p class="lead">Pocketrig puts your Windows PC on your Android phone. Control the desktop, stream games with sound at low latency, and launch your library from the couch. It connects phone to PC directly, encrypted, with no cloud account in the middle.</p>
+      <div class="cta">
+        <a class="btn" href="#download">Try the early build</a>
+        <a class="btn btn-ghost" href="https://github.com/lapislui/my-latest-anydesk-plan">View on GitHub</a>
+      </div>
+      <ul class="facts">
+        <li><b>H.264</b> on the GPU (NVENC)</li>
+        <li><b>TLS 1.3</b> pinned</li>
+        <li><b>0</b> servers in between</li>
+      </ul>
+    </div>
+
+    <!-- phone mockup -->
+    <div class="hero-art" aria-label="Illustration: a phone showing a PC game with an on-screen toolbar">
+      <div class="phone">
+        <div class="phone-screen">
+          <div class="game">
+            <div class="sky"></div>
+            <div class="sun"></div>
+            <div class="mtn m1"></div><div class="mtn m2"></div>
+            <div class="road"></div>
+            <div class="car"></div>
+            <div class="hud">
+              <span>LAP 2/3</span><span>148 km/h</span>
+            </div>
+            <div class="overlay-stats">1080p · 60 fps · 20 Mbit/s</div>
+          </div>
+          <div class="toolbar">
+            <span>⌨</span><span>🖱</span><span>🔊</span><span>📋</span><span>⚙</span>
+          </div>
+        </div>
+      </div>
+      <p class="art-note">Illustration. Real screenshots coming after on-device testing.</p>
+    </div>
+  </div>
+</section>
+
+<!-- WHAT IT IS -->
+<section class="band">
+  <div class="wrap three">
+    <div>
+      <h3>Remote desktop</h3>
+      <p>See and control your whole PC from the phone. Trackpad or direct touch, phone keyboard or a Bluetooth keyboard and mouse.</p>
+    </div>
+    <div>
+      <h3>Game streaming</h3>
+      <p>The GPU encodes the screen in hardware, so frames leave the PC fast. PC sound plays on the phone.</p>
+    </div>
+    <div>
+      <h3>Game library</h3>
+      <p>Your Steam and Epic games in one place with cover art, launched with a tap from the phone. <span class="tag soon">Planned</span></p>
+    </div>
+  </div>
+</section>
+
+<!-- FEATURES -->
+<section id="features" class="sec">
+  <div class="wrap">
+    <p class="kicker">Features</p>
+    <h2>One app instead of three.</h2>
+    <p class="sub">Most people juggle a remote desktop tool, a game streaming tool and a launcher. Pocketrig is being built to do all three on one connection. Each card says plainly whether it works today.</p>
+
+    <div class="grid">
+      <article class="card">
+        <div class="ic">▶</div>
+        <h3>Low-latency video</h3>
+        <p>Desktop Duplication capture straight into the NVIDIA hardware encoder. Frames are sent the moment they're encoded, with no buffering on either side.</p>
+        <span class="tag ok">Working</span>
+      </article>
+      <article class="card">
+        <div class="ic">☝</div>
+        <h3>Touch, mouse and keyboard</h3>
+        <p>Trackpad mode by default: drag to move, tap to click, two fingers to scroll. Switch to direct touch, or plug in a Bluetooth keyboard and mouse. Stuck keys are released if the phone drops.</p>
+        <span class="tag built">Built, in testing</span>
+      </article>
+      <article class="card">
+        <div class="ic">♪</div>
+        <h3>PC sound on the phone</h3>
+        <p>Whatever the PC plays is captured and streamed alongside the picture, so you hear the game, not your laptop speakers across the room.</p>
+        <span class="tag built">Built, in testing</span>
+      </article>
+      <article class="card">
+        <div class="ic">⧉</div>
+        <h3>Shared clipboard</h3>
+        <p>Copy text on the phone, paste it on the PC, and the other way around.</p>
+        <span class="tag built">Built, in testing</span>
+      </article>
+      <article class="card">
+        <div class="ic">▣</div>
+        <h3>PC app in the tray</h3>
+        <p>Starts with Windows and sits in the tray. Pair phones, remove them, and change quality, frame rate, monitor and sound from one small window.</p>
+        <span class="tag built">Built, in testing</span>
+      </article>
+      <article class="card">
+        <div class="ic">⌁</div>
+        <h3>Play from anywhere</h3>
+        <p>Over the internet, not just home Wi-Fi: QUIC transport, IPv6 and UPnP for direct connections, error correction and bitrate that adapts to your network.</p>
+        <span class="tag soon">Planned · Phase 3</span>
+      </article>
+      <article class="card">
+        <div class="ic">🎮</div>
+        <h3>Game mode</h3>
+        <p>A virtual display sized to your phone, virtual gamepads with on-screen controls, HEVC for sharper images, and the PC speakers muted while you play.</p>
+        <span class="tag soon">Planned · Phase 4</span>
+      </article>
+      <article class="card">
+        <div class="ic">▤</div>
+        <h3>Game library</h3>
+        <p>Imports your Steam and Epic games with cover art. Browse on the phone, tap one, and the PC starts it and switches to game mode.</p>
+        <span class="tag soon">Planned · Phase 5</span>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- HOW IT WORKS -->
+<section id="how" class="sec alt">
+  <div class="wrap">
+    <p class="kicker">How it works</p>
+    <h2>Scan once. Tap Connect after that.</h2>
+
+    <ol class="steps">
+      <li>
+        <span class="num">1</span>
+        <h3>Install on the PC</h3>
+        <p>Run the installer. No admin rights needed. Windows asks once to add a firewall rule for Pocketrig only, on your home network only.</p>
+      </li>
+      <li>
+        <span class="num">2</span>
+        <h3>Scan the QR code</h3>
+        <p>The PC app shows a code that works once and expires in 5 minutes. Scan it with the phone app and the two are paired.</p>
+      </li>
+      <li>
+        <span class="num">3</span>
+        <h3>Play</h3>
+        <p>The picture, sound and controls flow over one encrypted connection. Next time, just tap Connect.</p>
+      </li>
+    </ol>
+
+    <div class="pipe" aria-label="Diagram of the data path from PC to phone">
+      <div class="node"><b>PC screen</b><small>Desktop Duplication</small></div>
+      <div class="arrow"></div>
+      <div class="node"><b>GPU encoder</b><small>NVENC H.264</small></div>
+      <div class="arrow"></div>
+      <div class="node hl"><b>TLS 1.3 link</b><small>direct, peer-to-peer</small></div>
+      <div class="arrow"></div>
+      <div class="node"><b>Phone decoder</b><small>MediaCodec low-latency</small></div>
+      <div class="arrow back"></div>
+      <div class="node"><b>Your touch</b><small>sent back as input</small></div>
+    </div>
+  </div>
+</section>
+
+<!-- SECURITY -->
+<section id="security" class="sec">
+  <div class="wrap split">
+    <div>
+      <p class="kicker">Security</p>
+      <h2>Your PC answers only to your phone.</h2>
+      <p class="sub">Remote access tools are a favourite target for scammers. Pocketrig is built so there's no account to steal, no server to breach, and nothing to connect to unless you paired it yourself.</p>
+      <a class="text-link" href="https://github.com/lapislui/my-latest-anydesk-plan/tree/phase2-control-audio-app#security-design">Read the full security design →</a>
+    </div>
+    <ul class="checks">
+      <li><b>No cloud account, no middleman.</b> The phone talks to the PC directly. There's no company server that sees or relays your screen.</li>
+      <li><b>QR pairing.</b> The code carries a single-use 128-bit secret that expires in 5 minutes. Nobody can pair without standing in front of your PC.</li>
+      <li><b>Pinned TLS 1.3.</b> Every connection is encrypted, and the phone checks the PC's certificate fingerprint from the QR, so nobody can pretend to be your PC.</li>
+      <li><b>Tokens, not passwords.</b> Each phone gets a random 256-bit token. The PC stores only its hash.</li>
+      <li><b>Unknown devices are dropped</b> before a single frame is sent, with a delay after every rejection.</li>
+      <li><b>Tight firewall rule.</b> Only the Pocketrig program, only its port, only private networks, only your local subnet.</li>
+      <li><b>Open source.</b> GPL-3.0. Anyone can read exactly what it does.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ROADMAP -->
+<section id="roadmap" class="sec alt">
+  <div class="wrap">
+    <p class="kicker">Roadmap</p>
+    <h2>Built one phase at a time.</h2>
+    <p class="sub">Each phase is tested on real hardware before the next one starts. Here's where things stand.</p>
+
+    <ol class="timeline">
+      <li class="done">
+        <span class="st">Done</span>
+        <h3>Phase 1 · Video on the home network</h3>
+        <p>Screen capture, GPU encoding and streaming to the phone over Wi-Fi. Proven on a real laptop and phone.</p>
+      </li>
+      <li class="done">
+        <span class="st">Done</span>
+        <h3>Phase 1.5 · Security</h3>
+        <p>QR pairing, pinned TLS 1.3, hashed tokens and the automatic firewall rule.</p>
+      </li>
+      <li class="now">
+        <span class="st">Testing</span>
+        <h3>Phase 2 · Control, sound and the PC app</h3>
+        <p>Touch, keyboard and mouse control, PC sound, shared clipboard, and the tray app. Built and waiting on real-device testing.</p>
+      </li>
+      <li>
+        <span class="st">Next</span>
+        <h3>Phase 3 · Over the internet</h3>
+        <p>QUIC, IPv6 and UPnP reachability, dynamic DNS, error correction, adaptive bitrate and Opus audio.</p>
+      </li>
+      <li>
+        <span class="st">Planned</span>
+        <h3>Phase 4 · Game mode</h3>
+        <p>Virtual display, virtual gamepads, on-screen controls, HEVC, and muting the PC speakers.</p>
+      </li>
+      <li>
+        <span class="st">Planned</span>
+        <h3>Phase 5 · Game library</h3>
+        <p>Steam and Epic import, cover art, and launching games from the phone.</p>
+      </li>
+      <li>
+        <span class="st">Planned</span>
+        <h3>Phase 6 · Polish</h3>
+        <p>Background service so you can handle admin prompts and the lock screen, auto-update, file transfer and multi-monitor.</p>
+      </li>
+    </ol>
+  </div>
+</section>
+
+<!-- DOWNLOAD -->
+<section id="download" class="sec">
+  <div class="wrap">
+    <p class="kicker">Get it</p>
+    <h2>Try the early build.</h2>
+    <p class="sub">There's no store release yet. Builds come straight from the project's automated build pipeline on GitHub. You'll need a free GitHub account to download them.</p>
+
+    <div class="dl">
+      <div class="dl-card">
+        <h3>Windows PC</h3>
+        <p class="req">Windows 10 or 11 · NVIDIA GPU with NVENC</p>
+        <ol>
+          <li>Open the repo's <b>Actions</b> tab and pick the <b>Windows PC app</b> build.</li>
+          <li>Open the latest green run and download <code>remote-play-pc-installer</code> (or <code>-portable</code>).</li>
+          <li>Run it, click <b>Yes</b> on the firewall prompt, and a QR code appears.</li>
+        </ol>
+        <a class="btn" href="https://github.com/lapislui/my-latest-anydesk-plan/actions">Go to builds</a>
+      </div>
+      <div class="dl-card">
+        <h3>Android phone</h3>
+        <p class="req">Android 8 or newer · tested target: Samsung Galaxy A31</p>
+        <ol>
+          <li>For now the phone app is built from the project's app spec, <code>docs/ai-studio-prompt.md</code>, in Google AI Studio. A ready-made APK comes once Phase 2 testing is done.</li>
+          <li>Install the APK (allow installs from your browser or file manager).</li>
+          <li>Tap <b>Scan QR code</b> and point it at the PC.</li>
+        </ol>
+        <a class="btn btn-ghost" href="https://github.com/lapislui/my-latest-anydesk-plan/tree/phase2-control-audio-app/docs">Open the app spec</a>
+      </div>
+    </div>
+    <p class="note">Heads-up: this is early software. Phase 2 hasn't finished real-device testing, so expect rough edges. File names still use the internal project name "remote-play".</p>
+  </div>
+</section>
+
+<!-- FAQ -->
+<section id="faq" class="sec alt">
+  <div class="wrap narrow">
+    <p class="kicker">FAQ</p>
+    <h2>Questions.</h2>
+
+    <details>
+      <summary>Does it cost anything?</summary>
+      <p>No. It's free and open source under GPL-3.0. There's no subscription because there's no server to pay for.</p>
+    </details>
+    <details>
+      <summary>Do I need an NVIDIA graphics card?</summary>
+      <p>Right now, yes. Encoding uses NVIDIA's NVENC hardware encoder. Support for other GPUs isn't on the roadmap yet.</p>
+    </details>
+    <details>
+      <summary>Can I use it away from home?</summary>
+      <p>Not yet. Today it works on your home network. Internet play is Phase 3, and it's designed to connect directly between your devices rather than through a relay server.</p>
+    </details>
+    <details>
+      <summary>Is there an iPhone app?</summary>
+      <p>No. Pocketrig is Android only for now.</p>
+    </details>
+    <details>
+      <summary>Will it work on a laptop with two GPUs?</summary>
+      <p>Yes. On hybrid-graphics laptops the fast capture path sometimes can't reach the NVIDIA chip, so Pocketrig switches to a copy path automatically.</p>
+    </details>
+    <details>
+      <summary>Why can't I click on some windows?</summary>
+      <p>Windows blocks input into programs running as administrator, and into UAC prompts, unless the sender also runs as administrator. A background service in Phase 6 fixes this.</p>
+    </details>
+    <details>
+      <summary>Could someone else connect to my PC?</summary>
+      <p>Only a phone that scanned your PC's QR code in the last 5 minutes, in person, can pair. Everything else is rejected before any picture is sent. See <a href="#security">Security</a>.</p>
+    </details>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div>
+      <a class="brand" href="#top"><span class="logo" aria-hidden="true"><svg viewBox="0 0 64 64"><rect x="14" y="4" width="36" height="56" rx="8" fill="none" stroke="currentColor" stroke-width="5"/><path d="M27 22l14 10-14 10z" fill="var(--violet)"/></svg></span>Pocketrig</a>
+      <p>Your PC, your phone, nothing in between.</p>
+    </div>
+    <div class="foot-links">
+      <a href="https://github.com/lapislui/my-latest-anydesk-plan">Source code</a>
+      <a href="https://github.com/lapislui/my-latest-anydesk-plan/blob/main/LICENSE">GPL-3.0 license</a>
+      <a href="https://github.com/lapislui/my-latest-anydesk-plan/issues">Report a bug</a>
+    </div>
+  </div>
+  <p class="wrap fine">NVIDIA, NVENC, Windows, Android, Steam and Epic are trademarks of their owners. Pocketrig is an independent project and isn't affiliated with them.</p>
+</footer>
+
+<script>
+  const btn = document.querySelector('.menu-btn');
+  const menu = document.getElementById('menu');
+  btn.addEventListener('click', () => {
+    const open = menu.classList.toggle('open');
+    btn.setAttribute('aria-expanded', open);
+  });
+  menu.addEventListener('click', e => {
+    if (e.target.tagName === 'A') { menu.classList.remove('open'); btn.setAttribute('aria-expanded', false); }
+  });
+</script>
+</body>
+</html>
