@@ -28,7 +28,7 @@ const VK_RETURN: u16 = 0x0D;
 const VK_TAB: u16 = 0x09;
 
 /// Most text a single message may type, so a huge paste can't freeze the PC.
-const MAX_TEXT_CHARS: usize = 2000;
+const MAX_TEXT_CHARS: usize = 4000;
 
 #[derive(Default)]
 pub struct Injector {

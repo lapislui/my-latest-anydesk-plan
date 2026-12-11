@@ -1,15 +1,15 @@
-Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket on home Wi-Fi, receives a live H.264 video stream and shows it full screen with the lowest possible latency.
+Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket on home Wi-Fi. It shows the PC screen full screen with the lowest possible latency, plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, and shares the clipboard both ways.
 
 Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 26, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET only (the QR scanner below needs no camera permission).
 
-The PC side already exists and is fixed. The protocol below must be implemented byte for byte, or the PC will reject the phone.
+The PC side already exists and is fixed (protocol version 3, "RPH3"). The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
 
 ==================================================
 SCREENS
 ==================================================
 
 1. Home screen, NOT paired yet:
-   - Short text: "Pair this phone with your PC once. On the PC, start the host: it shows a QR code."
+   - Short text: "Pair this phone with your PC once. On the PC, open Remote Play and click 'Show QR code'."
    - Button "Scan QR code": use Google's code scanner from Play services
      (dependency com.google.android.gms:play-services-code-scanner:16.1.0,
      GmsBarcodeScanning.getClient(context, GmsBarcodeScannerOptions with FORMAT_QR_CODE).startScan()).
@@ -23,12 +23,24 @@ SCREENS
    - Editable field with the PC address (IP:port), pre-filled, in case the PC's IP changes. Save it if edited.
    - Button "Connect" opens the stream screen.
    - Button "Unpair and pair again" deletes the saved pairing.
+   - A "Settings" section, saved in SharedPreferences:
+     - Touch mode: "Trackpad" (default) or "Direct touch".
+     - Trackpad speed: slider 0.5 to 3.0, default 1.5.
+     - Play PC sound: on by default.
+     - Share clipboard: on by default.
+     - Show stats: off by default.
 
 3. Stream screen:
    - Landscape (sensorLandscape), full-screen immersive (hide status and navigation bars), keep the screen on.
-   - Video in an Android SurfaceView wrapped with AndroidView. Do NOT use TextureView, ExoPlayer, Media3, VideoView or WebView.
+   - Video in an Android SurfaceView. Put the SurfaceView inside a custom FrameLayout subclass named
+     RemoteInputView (see INPUT) and show it with AndroidView. Do NOT use TextureView, ExoPlayer, Media3,
+     VideoView or WebView.
    - Center the video and letterbox it to its aspect ratio (16:9 video on a 20:9 screen must not stretch).
-   - A small semi-transparent stats overlay in the top-left corner.
+   - A small round semi-transparent button in the top-right corner opens a toolbar overlay (a row of icon
+     buttons with text labels) with: Keyboard, Mode (shows "Trackpad" or "Direct touch", tap to switch),
+     Sound on/off, Send clipboard to PC, Stats on/off, Disconnect. The toolbar hides after 4 seconds without use.
+   - Stats overlay in the top-left corner when enabled (see STATS).
+   - Phone Back button: show a dialog "Disconnect from <hostName>?" with Disconnect and Cancel.
    - On any error show a clear message and a Back button. Never crash; catch every exception.
 
 ==================================================
@@ -64,35 +76,158 @@ CONNECTION (TLS 1.3 with a pinned certificate)
    fingerprint using MessageDigest.isEqual. Throw CertificateException on mismatch. Do not use the system
    trust store. Do not do hostname verification (the certificate is self-signed; the pin is the check).
 4. If the handshake fails with SSLException, show: "This PC's security key does not match the paired one.
-   If you reinstalled the host, unpair and pair again."
-5. Send the hello (all integers big-endian):
-   - Normal connect: ASCII "RPH2", byte 1, then the 32-byte token.               (37 bytes)
-   - Pairing:        ASCII "RPH2", byte 2, then the 16-byte secret from the link,
+   If you reinstalled Remote Play on the PC, unpair and pair again."
+5. Send the hello:
+   - Normal connect: ASCII "RPH3", byte 1, then the 32-byte token.               (37 bytes)
+   - Pairing:        ASCII "RPH3", byte 2, then the 16-byte secret from the link,
                      then the new 32-byte token, then 1 byte name length, then the
                      device name in UTF-8 (Build.MODEL, cut to at most 64 bytes).
-6. Read the 5-byte reply: ASCII "RPH2" then a status byte.
+6. Read the 5-byte reply: ASCII "RPH3" then a status byte.
    - 0 = OK. Continue. (If pairing, save the pairing now.)
    - 1 = "The PC doesn't know this phone. Unpair and pair again."
-   - 2 = "The PC isn't in pairing mode. Start the host with --pair and scan the new QR code."
+   - 2 = "The PC isn't in pairing mode. In Remote Play on the PC click 'Show QR code' and scan the new code."
    - 3 = "Pairing code is wrong or expired (codes last 5 minutes). Scan the new QR code."
+   - 4 = "The PC rejected the request. Make sure the phone app and the PC app are both up to date."
    - anything else = "The PC rejected the request (status N)."
-   If the first 4 bytes are not "RPH2": "Not a Remote Play host (or an older version)."
+   If the first 4 bytes are not "RPH3": "This PC runs a different version of Remote Play. Update the PC app."
    For any non-zero status, close the connection.
 7. Set the read timeout back to 0 (no timeout).
 
 ==================================================
-STREAM MESSAGES (inside TLS, big-endian)
+MESSAGES FROM THE PC (inside TLS)
 ==================================================
 
-PC -> phone, repeated forever: u32 payloadLength, u8 flags, u64 hostTimeUs, then payloadLength bytes.
-- Reject payloadLength above 16 MB.
-- flags bit 0 (value 1) = keyframe. flags bit 1 (value 2) = pong.
-- Video payload = exactly one complete H.264 access unit in Annex-B format (00 00 00 01 start codes).
-  Keyframes start with SPS and PPS NAL units.
-- Pong payload = 8 bytes: the u64 the phone sent in its ping. Round-trip time = now minus that value.
+Repeated forever: u32 payloadLength, u8 type, u64 hostTimeUs, then payloadLength bytes (13-byte header).
+Reject payloadLength above 16 MB (close with an error). Skip the payload of any unknown type.
 
-Phone -> PC, once per second: a ping of 9 bytes = one byte with value 1, then u64 System.nanoTime()/1000.
-Writing pings from one thread while another thread reads the same SSLSocket is fine.
+- type 0 = video frame, type 1 = video keyframe. Payload = exactly one complete H.264 access unit in
+  Annex-B format (00 00 00 01 start codes). Keyframes start with SPS and PPS NAL units.
+- type 2 = pong. Payload = the 8 bytes the phone sent in its ping. Round-trip time = now minus that value.
+- type 3 = audio. Payload = u32 sampleRate (big-endian), u8 channels, then PCM samples as signed 16-bit
+  LITTLE-endian, interleaved. Normally 48000 Hz, 2 channels, 10 ms per message (1920 PCM bytes).
+- type 4 = clipboard text copied on the PC, UTF-8.
+
+==================================================
+MESSAGES TO THE PC (inside TLS)
+==================================================
+
+Every message: u8 kind, u16 payloadLength, then the payload.
+
+| kind | meaning        | payload                                                                 |
+|------|----------------|-------------------------------------------------------------------------|
+| 1    | ping           | u64 System.nanoTime()/1000                                               |
+| 2    | mouse move     | i16 dx, i16 dy (relative pixels; positive = right / down)               |
+| 3    | mouse position | u16 x, u16 y: 0..65535 across the PC screen (0,0 top-left)              |
+| 4    | mouse button   | u8 button (1 left, 2 right, 3 middle), u8 pressed (1 down, 0 up)        |
+| 5    | scroll         | i16 vertical, i16 horizontal; 120 = one wheel notch; positive = up / right |
+| 6    | key            | u16 Windows virtual-key code, u8 pressed (1 down, 0 up)                 |
+| 7    | type text      | UTF-8 text, at most 4000 bytes per message (split longer text)          |
+| 8    | clipboard      | UTF-8 text for the PC clipboard, at most 60000 bytes (skip larger)      |
+
+Example: a ping is 11 bytes: 01 00 08 then the 8-byte time. A left click is two messages: 04 00 02 01 01 and 04 00 02 01 00.
+
+All sending happens on ONE writer thread that owns the SSLSocket's output stream (wrapped in a
+BufferedOutputStream). Other code puts byte arrays on a LinkedBlockingQueue; the writer takes one, then
+drains whatever else is queued, writes all of it, and flushes. Never write to the socket from the UI thread.
+Send a ping every second.
+
+==================================================
+INPUT
+==================================================
+
+RemoteInputView (the FrameLayout holding the SurfaceView) handles all touch, keyboard and mouse input in
+plain Android View code (override onTouchEvent, onCreateInputConnection, onCapturedPointerEvent,
+onGenericMotionEvent). It knows the rectangle where the video is drawn (after letterboxing).
+
+Trackpad mode (default). The phone screen is a laptop touchpad:
+- One finger moves: send kind 2 with dx, dy = finger movement in pixels times the trackpad speed setting.
+  Keep the fractional remainder for the next event. Clamp each value to -32768..32767.
+- One-finger tap (finger down less than 200 ms and moved less than 10 dp): left click.
+- Tap, then touch again within 300 ms and move: drag. Send left button down when the second touch starts
+  moving, moves while dragging, left button up when the finger lifts.
+- Two-finger tap (both fingers down less than 250 ms, little movement): right click.
+- Long press, one finger, 600 ms without moving: right click (vibrate briefly).
+- Two-finger drag: scroll. vertical = round(finger movement down in pixels * 2), horizontal =
+  round(finger movement left in pixels * 2), so content follows the fingers like on a phone. Send kind 5
+  for every move event, no mouse move while scrolling.
+
+Direct-touch mode. The phone screen maps onto the PC screen:
+- Finger down inside the video rectangle: send kind 3 with x = (touchX - videoLeft) / videoWidth * 65535 and
+  y = (touchY - videoTop) / videoHeight * 65535 (clamped to 0..65535), then left button down.
+- Move: kind 3 with the new position. Lift: left button up.
+- Touches outside the video rectangle are ignored. Long press = right click at that point. Two-finger drag
+  scrolls like trackpad mode.
+
+On-screen keyboard (toolbar "Keyboard"):
+- RemoteInputView returns true from onCheckIsTextEditor and is focusable in touch mode. "Keyboard" calls
+  requestFocus() and InputMethodManager.showSoftInput(view, 0); tapping again hides it.
+- onCreateInputConnection: set outAttrs.inputType = TYPE_CLASS_TEXT or TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+  TYPE_TEXT_FLAG_NO_SUGGESTIONS (so keyboards send every letter at once instead of whole words), imeOptions =
+  IME_FLAG_NO_EXTRACT_UI or IME_FLAG_NO_FULLSCREEN or IME_ACTION_NONE. Return a BaseInputConnection(view, false)
+  subclass that overrides:
+  - commitText(text): send kind 7 with the text ("\n" is fine: the PC presses Enter).
+  - setComposingText / finishComposingText: if a keyboard still composes, send the composed text once it is
+    finished (commit), never twice.
+  - deleteSurroundingText(before, after): send Backspace (VK 0x08) down+up "before" times and Delete (0x2E)
+    down+up "after" times.
+  - sendKeyEvent(event): translate with the key table below and send kind 6.
+- While the keyboard is open, show a horizontally scrollable row of special keys above it:
+  Esc, Tab, Ctrl, Alt, Shift, Win, ←, ↑, ↓, →, Home, End, PgUp, PgDn, Del, F1 to F12.
+  Ctrl, Alt, Shift and Win are sticky: tap once to hold it (highlight it), and it is released (key up sent)
+  after the next key or character. While Ctrl, Alt or Win is held, typed letters a–z and digits 0–9 must be
+  sent as kind 6 key presses (VK 0x41–0x5A and 0x30–0x39) instead of kind 7 text, so Ctrl+C etc. work.
+
+Bluetooth or USB keyboard:
+- Override the Activity's dispatchKeyEvent while streaming. For every KeyEvent whose keycode is in the table,
+  send kind 6 (pressed = ACTION_DOWN, repeats included) and consume it. Let KEYCODE_BACK from the phone's own
+  navigation through to the Back dialog.
+- Android keycode → Windows VK table:
+  A–Z → 0x41–0x5A; 0–9 → 0x30–0x39; F1–F12 → 0x70–0x7B; ENTER → 0x0D; NUMPAD_ENTER → 0x0D; ESCAPE → 0x1B;
+  DEL (backspace) → 0x08; FORWARD_DEL → 0x2E; TAB → 0x09; SPACE → 0x20; SHIFT_LEFT → 0xA0; SHIFT_RIGHT → 0xA1;
+  CTRL_LEFT → 0xA2; CTRL_RIGHT → 0xA3; ALT_LEFT → 0xA4; ALT_RIGHT → 0xA5; META_LEFT → 0x5B; META_RIGHT → 0x5C;
+  CAPS_LOCK → 0x14; DPAD_LEFT → 0x25; DPAD_UP → 0x26; DPAD_RIGHT → 0x27; DPAD_DOWN → 0x28; MOVE_HOME → 0x24;
+  MOVE_END → 0x23; PAGE_UP → 0x21; PAGE_DOWN → 0x22; INSERT → 0x2D; MINUS → 0xBD; EQUALS → 0xBB;
+  LEFT_BRACKET → 0xDB; RIGHT_BRACKET → 0xDD; BACKSLASH → 0xDC; SEMICOLON → 0xBA; APOSTROPHE → 0xDE;
+  GRAVE → 0xC0; COMMA → 0xBC; PERIOD → 0xBE; SLASH → 0xBF; NUMPAD_0–NUMPAD_9 → 0x60–0x69;
+  NUMPAD_MULTIPLY → 0x6A; NUMPAD_ADD → 0x6B; NUMPAD_SUBTRACT → 0x6D; NUMPAD_DOT → 0x6E; NUMPAD_DIVIDE → 0x6F;
+  NUM_LOCK → 0x90; SCROLL_LOCK → 0x91; SYSRQ → 0x2C; BREAK → 0x13; MENU → 0x5D.
+
+Bluetooth or USB mouse:
+- When a MotionEvent arrives from SOURCE_MOUSE, call requestPointerCapture() on RemoteInputView (it must have
+  focus). In onCapturedPointerEvent: AXIS_RELATIVE_X / AXIS_RELATIVE_Y → kind 2 (no speed factor);
+  ACTION_BUTTON_PRESS / ACTION_BUTTON_RELEASE with actionButton BUTTON_PRIMARY / BUTTON_SECONDARY /
+  BUTTON_TERTIARY → kind 4 with button 1 / 2 / 3; ACTION_SCROLL: AXIS_VSCROLL * 120 → vertical,
+  AXIS_HSCROLL * 120 → horizontal (kind 5).
+- Release pointer capture when the stream screen is paused or the toolbar opens.
+
+==================================================
+SOUND
+==================================================
+
+- When "Play PC sound" is on, create an AudioTrack with AudioTrack.Builder: AudioAttributes USAGE_MEDIA,
+  CONTENT_TYPE_MUSIC; AudioFormat ENCODING_PCM_16BIT, the message's sample rate, CHANNEL_OUT_STEREO
+  (CHANNEL_OUT_MONO if channels = 1); setPerformanceMode(PERFORMANCE_MODE_LOW_LATENCY); TRANSFER_MODE_STREAM;
+  buffer size = max(AudioTrack.getMinBufferSize(...), 4 * 1920). Recreate it if the rate or channels change.
+- The network thread never blocks on audio: it offers each PCM block to an ArrayBlockingQueue(32) and drops it
+  if full. A dedicated audio thread takes blocks and calls audioTrack.write(bytes, 0, len) (blocking).
+  The PCM bytes are already little-endian 16-bit, so write them unchanged.
+- Keep latency low: if more than 6 blocks (60 ms) are waiting, drop the oldest until 2 remain, and count
+  the drops. Call play() after the first block arrives.
+- The toolbar's Sound button mutes by pausing the AudioTrack and dropping incoming blocks (the PC keeps sending).
+- Release the AudioTrack when the stream screen closes.
+
+==================================================
+CLIPBOARD
+==================================================
+
+When "Share clipboard" is on:
+- PC → phone (type 4): on the main thread, set ClipboardManager's primary clip to
+  ClipData.newPlainText("From PC", text). Remember it as lastClipboard.
+- Phone → PC: when the stream screen gains window focus, and in a ClipboardManager.OnPrimaryClipChangedListener
+  registered while the stream screen is visible, read the primary clip's text (coerceToText). If it is not
+  empty and differs from lastClipboard, send kind 8 and set lastClipboard.
+- The toolbar's "Send clipboard to PC" button sends the current phone clipboard text as kind 8 right away.
+- Text over 60000 UTF-8 bytes is not sent (show a short Toast "Clipboard text is too long to send").
 
 ==================================================
 DECODING (the important part for latency)
@@ -110,25 +245,29 @@ DECODING (the important part for latency)
   (c) KEY_PRIORITY = 0 only.
   Also report whether the decoder lists FEATURE_LowLatency.
 - Configure the decoder with the SurfaceView's Surface.
-- Three background threads:
-  1. Network thread: reads messages; for each video frame, dequeueInputBuffer (10 ms timeout, retry while
+- Background threads:
+  1. Network reader: reads messages; for each video frame, dequeueInputBuffer (10 ms timeout, retry while
      running), copy the whole access unit into one input buffer, queueInputBuffer with
-     presentationTimeUs = arrival time in microseconds (System.nanoTime()/1000).
-  2. Render thread: loop dequeueOutputBuffer with a 10 ms timeout and immediately call
+     presentationTimeUs = arrival time in microseconds (System.nanoTime()/1000). Audio and clipboard
+     messages are handed off as described above.
+  2. Render: loop dequeueOutputBuffer with a 10 ms timeout and immediately call
      releaseOutputBuffer(index, true). Never hold, queue or schedule frames by timestamp.
-  3. Ping thread: sends the ping each second and refreshes the stats.
+  3. Writer: the single thread that sends to the PC (see MESSAGES TO THE PC).
+  4. Ping: queues a ping each second and refreshes the stats.
+  5. Audio player (see SOUND).
 - On INFO_OUTPUT_FORMAT_CHANGED read the video width and height (use crop-left/right/top/bottom when present)
-  and resize the SurfaceView to keep the aspect ratio.
+  and resize the SurfaceView to keep the aspect ratio; update the video rectangle used for direct touch.
 - Start everything in surfaceCreated. In surfaceDestroyed close the socket, stop all threads, stop and release
-  the decoder.
+  the decoder and the AudioTrack. Before closing, send key-up for any sticky modifier still held.
 
 ==================================================
-STATS OVERLAY (refresh once per second)
+STATS OVERLAY (refresh once per second, when enabled)
 ==================================================
 
 - received fps, shown fps, Mbit/s
 - average and maximum decode time in ms (render time minus presentationTimeUs)
 - network round-trip time in ms
+- audio: on/off, blocks waiting (in ms), dropped blocks
 - decoder name, which low-latency option (a, b or c) was accepted, and whether FEATURE_LowLatency is supported
 
 Deliver the complete project with every file. No placeholders, no TODOs, no features beyond this.
