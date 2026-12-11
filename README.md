@@ -9,6 +9,16 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 | `host/` | Windows host, Rust. Phase 1: captures the screen, encodes H.264 on the NVIDIA GPU, streams it over the LAN |
 | `android/` | Android app, Kotlin. Phase 1: connects to the host, decodes with low-latency MediaCodec, shows stats |
 
+## Roadmap
+
+1. Phase 1: LAN video proof (done)
+2. Phase 1.5: security: QR pairing, pinned TLS 1.3, automatic firewall rule (done)
+3. Phase 2: input (touch, mouse, keyboard), PC audio, shared clipboard, Tauri desktop app on the PC
+4. Phase 3: internet: QUIC, IPv6/UPnP reachability, dynamic DNS, FEC, adaptive bitrate
+5. Phase 4: game mode: virtual display, virtual gamepads, on-screen controls, HEVC
+6. Phase 5: game library: Steam/Epic import, cover art, launch from phone
+7. Phase 6: polish: installer and service, auto-update, file transfer, multi-monitor
+
 ## Running it (secure version)
 
 Everything between the PC and the phone is encrypted with TLS 1.3, and the PC only accepts phones you paired by scanning its QR code. Nothing else on your Wi-Fi can connect or watch.
