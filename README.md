@@ -9,64 +9,45 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 | `host/` | Windows host, Rust. Phase 1: captures the screen, encodes H.264 on the NVIDIA GPU, streams it over the LAN |
 | `android/` | Android app, Kotlin. Phase 1: connects to the host, decodes with low-latency MediaCodec, shows stats |
 
-## Phase 1: LAN video proof
+## Running it (secure version)
 
-Goal: the laptop screen shows on the phone at 1080p60, with low delay, over home Wi-Fi.
+Everything between the PC and the phone is encrypted with TLS 1.3, and the PC only accepts phones you paired by scanning its QR code. Nothing else on your Wi-Fi can connect or watch.
 
-Phase 1 uses `ffmpeg.exe` for capture and encode (its `ddagrab` + `h264_nvenc`), so we can measure the phone side first. Later phases replace ffmpeg with native Rust capture and encode.
+### PC
 
-### 1. Set up the PC (once)
+1. Install ffmpeg once: `winget install -e --id Gyan.FFmpeg` (then open a new PowerShell window).
+2. Download the host: GitHub → Actions → **Windows host** → latest green run → `rph-host-windows`. Unzip `rph-host.exe` into a folder of its own, for example `C:\RemotePlay`.
+3. Double-click `rph-host.exe` (or run it from PowerShell to see the log).
+   - First run: Windows asks "Do you want to allow this app to make changes?" → **Yes**. That adds a firewall rule for this program only, on Private networks, from your home network only.
+   - If Windows says your Wi-Fi is Public, switch it: Settings → Network & internet → Wi-Fi → your network → Network profile type → **Private**.
+4. With no phone paired yet, the window shows a QR code for 5 minutes.
 
-1. Install Rust from https://rustup.rs (default options; let it install the Visual Studio C++ build tools).
-2. Download ffmpeg: https://www.gyan.dev/ffmpeg/builds/ → `ffmpeg-release-full.7z`. Extract it to `C:\ffmpeg`, so `C:\ffmpeg\bin\ffmpeg.exe` exists.
-3. Update the NVIDIA driver (GeForce Experience / NVIDIA app). NVENC in recent ffmpeg needs a recent driver.
-4. Check ffmpeg sees what we need, in PowerShell:
+### Phone
 
-   ```powershell
-   C:\ffmpeg\bin\ffmpeg.exe -hide_banner -filters | Select-String ddagrab
-   C:\ffmpeg\bin\ffmpeg.exe -hide_banner -encoders | Select-String h264_nvenc
-   ```
+1. Install the APK: GitHub → Actions → **Android APK** → latest green run → `remote-play-apk`.
+2. Open Remote Play → **Scan QR code** → point it at the PC screen. Done: it pairs and starts streaming.
+3. Next time just tap **Connect**.
 
-   Both lines must print something.
+### Options
 
-### 2. Run the host
+`--pair` (pair another phone), `--unpair-all`, `--bitrate 20`, `--fps 60`, `--display 0`, `--path auto|direct|copy`, `--port 47900`, `--ffmpeg <path>`, `--no-firewall`.
 
-```powershell
-cd host
-cargo run --release -- --ffmpeg C:\ffmpeg\bin\ffmpeg.exe
-```
-
-The first build takes a minute. It prints a line like `in the phone app, enter: 192.168.1.20:47900`. The first time, Windows Firewall asks about network access: allow it on **Private** networks.
-
-Options: `--bitrate 20` (Mbit/s), `--fps 60`, `--display 0` (which monitor), `--path auto|direct|copy`, `--port 47900`.
-
-### 3. Build and install the phone app
-
-1. Open the `android` folder in Android Studio (File → Open). Let it sync; it downloads the Android SDK pieces it needs.
-2. Plug in the phone with USB debugging on, pick it in the device list, press Run ▶.
-
-### 4. Test
-
-1. Phone and PC on the same Wi-Fi (5 GHz if you have it).
-2. Open **Remote Play** on the phone, type the address the host printed, tap Connect.
-3. The overlay shows: received fps, shown fps, Mbit/s, decode time, network round-trip, decoder name, low-latency level.
-
-Pass for Phase 1:
-
-- Shown fps stays near 60.
-- Decode avg under about 10 ms.
-- Glass-to-glass under 50 ms: open an online stopwatch with milliseconds on the PC, take one photo showing both the PC screen and the phone, subtract the two times. Do this 3 times.
-
-Send back: a screenshot of the phone overlay, the host window text, and the 3 stopwatch differences.
+Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that folder to reset everything.
 
 ### Troubleshooting
 
-- **Host says "no frames from the direct path; trying the next one"**: expected on hybrid-graphics laptops. The copy path adds a few ms but works. To force it: `--path copy`.
-- **`ddagrab` not found**: ffmpeg is too old or the "essentials" build; use the "full" build from gyan.dev.
-- **`h264_nvenc` errors like "driver does not support the required nvenc API version"**: update the NVIDIA driver.
-- **Phone says connection timed out**: wrong IP, different Wi-Fi, or Windows Firewall blocked it (Windows Security → Firewall → Allow an app → `rph-host`, tick Private).
-- **Black screen on the phone with fps counting**: the screen may be on the integrated GPU; try `--path copy`.
+- **"this PC's security key does not match"** on the phone: the host data folder was reset. Unpair on the phone and pair again.
+- **"the PC doesn't know this phone"**: run the host with `--pair` and scan again.
+- **No frames from the direct path**: normal on hybrid-graphics laptops; it falls back to the copy path automatically.
+- **Connection timed out**: PC and phone on different Wi-Fi, the network is set to Public, or you clicked No on the permission prompt (restart the host to be asked again).
 
-## Wire format (Phase 1)
+## Security design
 
-TCP, big-endian. Host sends `RPH1` + version byte, then messages `u32 len, u8 flags, u64 host_time_us, payload` (flag 1 = keyframe, 2 = pong). The phone sends 9-byte pings `u8 1, u64 phone_time_us`. Phase 3 replaces this with encrypted QUIC.
+- Host identity: self-signed ECDSA certificate created on first run. The phone pins its SHA-256 fingerprint from the QR code, so no one can impersonate the PC.
+- Pairing: the QR carries a single-use 128-bit secret valid for 5 minutes. The phone sends it over TLS together with a new random 256-bit token; the host stores only the token's SHA-256.
+- Every later connection: pinned TLS 1.3, then the token. Unknown devices are dropped before any video is sent, with a 1-second delay after each rejection.
+- Firewall: inbound allow only for `rph-host.exe`, TCP on its port, Private profile, local subnet.
+
+## Wire format
+
+TLS 1.3. Phone sends `RPH2` + kind (1 = token, 2 = pairing) + fields; host answers `RPH2` + status. Then host sends `u32 len, u8 flags, u64 host_time_us, payload` (flag 1 keyframe, 2 pong) and the phone sends 9-byte pings. See `host/src/protocol.rs`.
