@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote Play</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <section class="card" id="status-card">
+      <div class="row">
+        <span class="dot" id="dot"></span>
+        <div class="grow">
+          <div class="title" id="status-title">Starting…</div>
+          <div class="sub" id="status-sub"></div>
+        </div>
+        <button id="disconnect" class="secondary" hidden>Disconnect</button>
+        <button id="retry" hidden>Retry</button>
+      </div>
+      <div class="error" id="error" hidden></div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2 class="grow">Pair a phone</h2>
+        <button id="pair">Show QR code</button>
+        <button id="cancel-pair" class="secondary" hidden>Cancel</button>
+      </div>
+      <div id="pairing" hidden>
+        <p class="sub">In the phone app tap <b>Pair with PC</b> and scan this code. It works once and expires in <span id="countdown">5:00</span>.</p>
+        <div id="qr"></div>
+        <details>
+          <summary>Can't scan? Use the link</summary>
+          <code id="link"></code>
+          <button id="copy-link" class="secondary small">Copy link</button>
+        </details>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Paired phones</h2>
+      <ul id="phones"></ul>
+      <p class="sub" id="no-phones" hidden>No phones yet. Use “Show QR code” above.</p>
+    </section>
+
+    <section class="card">
+      <details id="settings-box">
+        <summary><h2>Settings</h2></summary>
+        <form id="settings">
+          <label class="check"><input type="checkbox" name="control"> Let the phone control mouse and keyboard</label>
+          <label class="check"><input type="checkbox" name="sound"> Send PC sound to the phone</label>
+          <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
+          <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
+          <div class="grid">
+            <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
+            <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>
+            <label>Monitor (0 = first)<input type="number" name="display" min="0" max="15"></label>
+            <label>Port<input type="number" name="port" min="1" max="65535"></label>
+            <label>Capture
+              <select name="capture_path">
+                <option value="auto">Automatic</option>
+                <option value="direct">Direct (fastest)</option>
+                <option value="copy">Copy (hybrid laptops)</option>
+              </select>
+            </label>
+            <label>ffmpeg.exe path<input type="text" name="ffmpeg" placeholder="installed copy"></label>
+          </div>
+          <div class="row end">
+            <span class="sub grow" id="settings-msg"></span>
+            <button type="submit">Save and restart</button>
+          </div>
+        </form>
+      </details>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary><h2>Activity log</h2></summary>
+        <pre id="log"></pre>
+      </details>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

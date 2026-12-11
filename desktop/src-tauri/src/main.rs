@@ -1,0 +1,383 @@
+//! Remote Play PC app: runs the host engine in the background, lives in the system tray,
+//! starts with Windows, and gives a small window for pairing, paired phones and settings.
+
+// No console window in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod settings;
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use qrcode::render::svg;
+use qrcode::QrCode;
+use rph_host::identity::{self, PairedDevices};
+use rph_host::{firewall, Command, Engine, Event};
+use serde::Serialize;
+use settings::Settings;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+const LOG_LINES: usize = 300;
+const TRAY_ID: &str = "main";
+
+#[derive(Serialize, Clone, Default)]
+struct Pairing {
+    link: String,
+    qr_svg: String,
+    /// Unix time in milliseconds when the code stops working.
+    expires_at_ms: u64,
+}
+
+#[derive(Serialize, Clone, Default)]
+struct Status {
+    /// "starting", "ready", "streaming" or "stopped".
+    state: String,
+    address: Option<String>,
+    phone: Option<String>,
+    fps: Option<f64>,
+    mbps: Option<f64>,
+    pairing: Option<Pairing>,
+    error: Option<String>,
+}
+
+struct Shared {
+    engine: Mutex<Option<Engine>>,
+    status: Mutex<Status>,
+    log: Mutex<VecDeque<String>>,
+    log_file: Mutex<Option<File>>,
+    settings: Mutex<Settings>,
+}
+
+fn main() {
+    // Elevated copy started by the firewall prompt: add the rule and exit, no window.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--setup-firewall") {
+        let port = args.get(i + 2).and_then(|p| p.parse().ok()).unwrap_or(47900);
+        std::process::exit(match firewall::install(port) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        });
+    }
+    let minimized = args.iter().any(|a| a == "--minimized");
+
+    let dir = identity::data_dir();
+    let (settings, existed) = Settings::load(&dir);
+    if !existed {
+        let _ = settings.save(&dir);
+    }
+    let log_file = OpenOptions::new().create(true).write(true).truncate(true).open(dir.join("remote-play.log")).ok();
+
+    let shared = Shared {
+        engine: Mutex::new(None),
+        status: Mutex::new(Status { state: "starting".into(), ..Status::default() }),
+        log: Mutex::new(VecDeque::new()),
+        log_file: Mutex::new(log_file),
+        settings: Mutex::new(settings),
+    };
+
+    let result = tauri::Builder::default()
+        // Must be first: a second launch just shows the running app.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
+        .manage(shared)
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            get_log,
+            open_pairing,
+            close_pairing,
+            disconnect,
+            list_phones,
+            remove_phone,
+            get_settings,
+            save_settings,
+            restart_engine,
+        ])
+        .setup(move |app| {
+            build_tray(app.handle())?;
+            apply_autostart(app.handle());
+            if !minimized {
+                show_main(app.handle());
+            }
+            start_engine(app.handle());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps Remote Play running in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        eprintln!("Remote Play could not start: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Remote Play", true, None::<&str>)?;
+    let pair = MenuItem::with_id(app, "pair", "Pair a phone", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &pair, &quit])?;
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("Remote Play: starting")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "pair" => {
+                send(app, Command::OpenPairing);
+                show_main(app);
+            }
+            "quit" => {
+                stop_engine(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn apply_autostart(app: &AppHandle) {
+    let want = app.state::<Shared>().settings.lock().unwrap().start_with_windows;
+    let auto = app.autolaunch();
+    let result = match (want, auto.is_enabled().unwrap_or(false)) {
+        (true, false) => auto.enable(),
+        (false, true) => auto.disable(),
+        _ => Ok(()),
+    };
+    if let Err(e) = result {
+        log_line(app, format!("could not change 'start with Windows': {e}"));
+    }
+}
+
+fn start_engine(app: &AppHandle) {
+    let shared = app.state::<Shared>();
+    let cfg = match shared.settings.lock().unwrap().to_config() {
+        Ok(c) => c,
+        Err(e) => {
+            update(app, |s| {
+                s.state = "stopped".into();
+                s.error = Some(format!("Settings problem: {e}"));
+            });
+            return;
+        }
+    };
+    update(app, |s| *s = Status { state: "starting".into(), ..Status::default() });
+    let handle = app.clone();
+    let engine = Engine::start(cfg, move |event| on_event(&handle, event));
+    *shared.engine.lock().unwrap() = Some(engine);
+}
+
+fn stop_engine(app: &AppHandle) {
+    // Take it out first so the lock is not held while the engine thread finishes.
+    let engine = app.state::<Shared>().engine.lock().unwrap().take();
+    if let Some(e) = engine {
+        e.stop();
+    }
+}
+
+fn send(app: &AppHandle, cmd: Command) {
+    if let Some(e) = app.state::<Shared>().engine.lock().unwrap().as_ref() {
+        e.send(cmd);
+    }
+}
+
+/// Runs on the engine thread for every engine event.
+fn on_event(app: &AppHandle, event: Event) {
+    match event {
+        Event::Listening { address, .. } => {
+            log_line(app, format!("ready for phones at {address}"));
+            update(app, |s| {
+                s.state = "ready".into();
+                s.address = Some(address);
+                s.error = None;
+            });
+        }
+        Event::PairingOpen { link, expires_in } => {
+            let qr_svg = QrCode::new(link.as_bytes())
+                .map(|c| c.render::<svg::Color>().min_dimensions(220, 220).quiet_zone(true).build())
+                .unwrap_or_default();
+            let expires_at_ms = now_ms() + expires_in.as_millis() as u64;
+            log_line(app, "pairing open: scan the QR code with the phone app".into());
+            update(app, |s| s.pairing = Some(Pairing { link, qr_svg, expires_at_ms }));
+        }
+        Event::PairingClosed => update(app, |s| s.pairing = None),
+        Event::Paired { name } => {
+            log_line(app, format!("paired with {name}"));
+            let _ = app.emit("phones-changed", ());
+        }
+        Event::Connected { name, peer } => {
+            log_line(app, format!("{name} connected from {peer}"));
+            update(app, |s| {
+                s.state = "streaming".into();
+                s.phone = Some(name);
+                s.fps = None;
+                s.mbps = None;
+            });
+        }
+        Event::Disconnected { name, error } => {
+            match &error {
+                Some(e) => log_line(app, format!("session with {name} ended: {e}")),
+                None => log_line(app, format!("{name} disconnected")),
+            }
+            update(app, |s| {
+                s.state = "ready".into();
+                s.phone = None;
+                s.fps = None;
+                s.mbps = None;
+                s.error = error;
+            });
+        }
+        Event::Stats { fps, mbps } => update(app, |s| {
+            s.fps = Some(fps);
+            s.mbps = Some(mbps);
+        }),
+        Event::Log(line) => log_line(app, line),
+        Event::Stopped { error } => {
+            if let Some(e) = &error {
+                log_line(app, format!("stopped: {e}"));
+            }
+            update(app, |s| {
+                s.state = "stopped".into();
+                s.phone = None;
+                s.pairing = None;
+                s.error = error;
+            });
+        }
+    }
+}
+
+fn update(app: &AppHandle, change: impl FnOnce(&mut Status)) {
+    let shared = app.state::<Shared>();
+    let snapshot = {
+        let mut s = shared.status.lock().unwrap();
+        change(&mut s);
+        s.clone()
+    };
+    let tip = match snapshot.state.as_str() {
+        "streaming" => format!("Remote Play: {} connected", snapshot.phone.as_deref().unwrap_or("phone")),
+        "ready" => "Remote Play: waiting for your phone".to_string(),
+        "stopped" => "Remote Play: stopped (open for details)".to_string(),
+        _ => "Remote Play: starting".to_string(),
+    };
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    let _ = app.emit("status", snapshot);
+}
+
+fn log_line(app: &AppHandle, line: String) {
+    let shared = app.state::<Shared>();
+    if let Some(f) = shared.log_file.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{line}");
+    }
+    {
+        let mut log = shared.log.lock().unwrap();
+        if log.len() >= LOG_LINES {
+            log.pop_front();
+        }
+        log.push_back(line.clone());
+    }
+    let _ = app.emit("log", line);
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// ---- Commands called by the window ----
+
+#[tauri::command]
+fn get_status(shared: State<Shared>) -> Status {
+    shared.status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_log(shared: State<Shared>) -> Vec<String> {
+    shared.log.lock().unwrap().iter().cloned().collect()
+}
+
+#[tauri::command]
+fn open_pairing(app: AppHandle) {
+    send(&app, Command::OpenPairing);
+}
+
+#[tauri::command]
+fn close_pairing(app: AppHandle) {
+    send(&app, Command::ClosePairing);
+}
+
+#[tauri::command]
+fn disconnect(app: AppHandle) {
+    send(&app, Command::Disconnect);
+}
+
+#[tauri::command]
+fn list_phones() -> Result<Vec<String>, String> {
+    PairedDevices::load(&identity::data_dir()).map(|d| d.names()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_phone(app: AppHandle, index: usize) -> Result<Vec<String>, String> {
+    let mut devices = PairedDevices::load(&identity::data_dir()).map_err(|e| e.to_string())?;
+    let name = devices.names().get(index).cloned();
+    devices.remove(index).map_err(|e| e.to_string())?;
+    if let Some(name) = name {
+        log_line(&app, format!("removed {name}; it must pair again to connect"));
+        let connected = app.state::<Shared>().status.lock().unwrap().phone.clone();
+        if connected.as_deref() == Some(name.as_str()) {
+            send(&app, Command::Disconnect);
+        }
+    }
+    Ok(devices.names())
+}
+
+#[tauri::command]
+fn get_settings(shared: State<Shared>) -> Settings {
+    shared.settings.lock().unwrap().clone()
+}
+
+/// Saves settings and restarts the engine with them. Runs off the UI thread because stopping
+/// the engine can take a moment.
+#[tauri::command(async)]
+fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    settings.to_config()?; // reject bad values before touching anything
+    settings.save(&identity::data_dir()).map_err(|e| format!("could not save settings: {e}"))?;
+    *app.state::<Shared>().settings.lock().unwrap() = settings;
+    apply_autostart(&app);
+    log_line(&app, "settings saved; restarting".into());
+    stop_engine(&app);
+    start_engine(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn restart_engine(app: AppHandle) {
+    stop_engine(&app);
+    start_engine(&app);
+}

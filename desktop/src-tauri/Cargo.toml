@@ -1,0 +1,28 @@
+[package]
+name = "remote-play"
+version = "0.3.0"
+edition = "2021"
+description = "Remote Play PC app: tray, pairing, settings and status for the host"
+license = "GPL-3.0-or-later"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+rph-host = { path = "../../host" }
+
+[features]
+# Serve the bundled UI files (always on: there is no dev server in this project).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
