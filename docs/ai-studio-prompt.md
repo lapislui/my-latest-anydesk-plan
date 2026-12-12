@@ -42,6 +42,13 @@ SCREENS
    - Stats overlay in the top-left corner when enabled (see STATS).
    - Phone Back button: show a dialog "Disconnect from <hostName>?" with Disconnect and Cancel.
    - On any error show a clear message and a Back button. Never crash; catch every exception.
+   - AUTO-RECONNECT: if the connection drops while streaming (end of stream, IOException, socket reset,
+     write failure) and the user did not choose Disconnect, do NOT show the error dialog. Keep the last video
+     frame on screen with a centered overlay "Reconnecting…" and a Cancel button. Release the decoder and
+     AudioTrack, then try a normal connect (hello kind 1 with the saved token; never pair again) right away,
+     then every 2 seconds, for up to 60 seconds. On success resume streaming (new decoder from the next
+     keyframe). Only if status 1, 2, 3 or 4 comes back, or 60 seconds pass, or the user taps Cancel, show the
+     error dialog. Also reconnect the same way when the app returns to the foreground.
 
 ==================================================
 PAIRING LINK (what the QR code contains)
@@ -246,10 +253,17 @@ DECODING (the important part for latency)
   Also report whether the decoder lists FEATURE_LowLatency.
 - Configure the decoder with the SurfaceView's Surface.
 - Background threads:
-  1. Network reader: reads messages; for each video frame, dequeueInputBuffer (10 ms timeout, retry while
-     running), copy the whole access unit into one input buffer, queueInputBuffer with
+  1. Network reader: reads messages as fast as they arrive and must NEVER wait long on anything else, because
+     if it stops reading the PC's sending stalls and the connection is lost. For each video frame,
+     dequeueInputBuffer with a 10 ms timeout, retrying for at most 30 ms in total. If no buffer is free by
+     then, drop the frame and drop every following frame of type 0 until the next keyframe (type 1), which
+     is always fed. Copy the whole access unit into one input buffer and queueInputBuffer with
      presentationTimeUs = arrival time in microseconds (System.nanoTime()/1000). Audio and clipboard
-     messages are handed off as described above.
+     messages are handed off as described above, never blocking. Count dropped video frames for the stats.
+     The PC may pause video for a few seconds (it restarts screen capture after a fullscreen switch and
+     changes quality on slow Wi-Fi; each restart begins with a keyframe that repeats SPS and PPS). Do not
+     treat a pause in video as an error and never use a read timeout or watchdog during streaming: the
+     connection is alive as long as the socket is open. Feed in-stream SPS/PPS to the decoder as normal data.
   2. Render: loop dequeueOutputBuffer with a 10 ms timeout and immediately call
      releaseOutputBuffer(index, true). Never hold, queue or schedule frames by timestamp.
   3. Writer: the single thread that sends to the PC (see MESSAGES TO THE PC).
@@ -264,7 +278,8 @@ DECODING (the important part for latency)
 STATS OVERLAY (refresh once per second, when enabled)
 ==================================================
 
-- received fps, shown fps, Mbit/s
+- received fps, shown fps, Mbit/s, dropped video frames
+- reconnect count for this session
 - average and maximum decode time in ms (render time minus presentationTimeUs)
 - network round-trip time in ms
 - audio: on/off, blocks waiting (in ms), dropped blocks

@@ -1,6 +1,7 @@
 //! Remote Play host library: everything the PC side does, shared by the console host
 //! (`rph-host`) and the PC app.
 
+pub mod adapt;
 pub mod audio;
 pub mod clipboard;
 pub mod config;

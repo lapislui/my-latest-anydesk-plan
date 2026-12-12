@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 
+use crate::adapt::Adapter;
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
 use crate::config::{CapturePath, Config};
@@ -29,8 +30,8 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// A connecting device must finish TLS and say who it is within this time.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-/// If the phone stops reading for this long, drop it.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// If the phone stops reading for this long, drop it. Quality drops long before this.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Pause after a rejected device, which slows down anyone guessing.
 const REJECT_DELAY: Duration = Duration::from_secs(1);
 /// How often the idle listener checks for commands.
@@ -355,13 +356,17 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     stats.add(&first);
     let mut last_frame = Instant::now();
     let mut restarts = Restarts::new();
+    let mut adapter = Adapter::new(cfg.bitrate_mbps, cfg.fps, Instant::now());
+    let mut live = cfg.clone(); // settings the encoder runs with right now
 
     loop {
         match encoder.frames.recv_timeout(STREAM_TICK) {
             Ok(frame) => {
+                let t = Instant::now();
                 if let Err(e) = send_frame(&mut ch, &frame, epoch) {
                     return Err(send_failed(e));
                 }
+                adapter.add_blocked(t.elapsed());
                 last_frame = Instant::now();
                 stats.add(&frame);
                 if let Some((fps, mbps)) = stats.take_if_due() {
@@ -379,7 +384,7 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 };
                 log(format!("{what}; restarting it"));
                 drop(encoder);
-                let (enc, first, p) = restart_encoder(cfg, path, &log, &mut restarts)?;
+                let (enc, first, p) = restart_encoder(&live, path, &log, &mut restarts)?;
                 encoder = enc;
                 path = p;
                 st.known_path = Some(p);
@@ -391,12 +396,37 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
             }
         }
 
+        if let Some(level) = adapter.tick(Instant::now()) {
+            let down = level.mbps < live.bitrate_mbps;
+            live.bitrate_mbps = level.mbps;
+            live.fps = level.fps;
+            log(format!(
+                "{}: {} Mbit/s, {} fps",
+                if down { "Wi-Fi can't keep up, lowering quality" } else { "Wi-Fi is keeping up, raising quality" },
+                level.mbps,
+                level.fps
+            ));
+            drop(encoder);
+            let (enc, first, p) = match start_encoder(&live, Some(path), &log) {
+                Ok(r) => r,
+                Err(_) => restart_encoder(&live, path, &log, &mut restarts)?,
+            };
+            encoder = enc;
+            path = p;
+            if let Err(e) = send_frame(&mut ch, &first, epoch) {
+                return Err(send_failed(e));
+            }
+            last_frame = Instant::now();
+        }
+
         if let Some(a) = &audio {
             while let Ok(pcm) = a.packets.try_recv() {
                 let payload = protocol::audio_payload(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
+                let t = Instant::now();
                 if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_AUDIO, now_us(epoch), &payload)) {
                     return Err(send_failed(e));
                 }
+                adapter.add_blocked(t.elapsed());
             }
         }
         if let Some(c) = &clip {
@@ -412,7 +442,9 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
             Ok(true) => {}
             Ok(false) => return Ok(SessionEnd::PhoneLeft),
             // Phones often just drop the socket instead of a clean TLS goodbye.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(SessionEnd::PhoneLeft),
+            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {
+                return Ok(SessionEnd::PhoneLeft)
+            }
             Err(e) => return Err(format!("connection error while reading from the phone: {e}")),
         }
         for msg in protocol::drain_messages(&mut inbox) {
@@ -529,7 +561,7 @@ fn restart_encoder(
 fn send_failed(e: io::Error) -> String {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            "the phone stopped receiving for 5 s (Wi-Fi too slow or out of range; try a lower quality)".into()
+            "the phone stopped receiving for 15 s (Wi-Fi dropped out, or the phone app froze)".into()
         }
         _ => format!("connection to the phone lost while sending: {e}"),
     }
