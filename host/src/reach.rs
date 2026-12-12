@@ -121,7 +121,7 @@ impl RouterPort {
                     thread::sleep(Duration::from_millis(250));
                 }
                 if matches!(last, Some(RouterState::Open { .. })) {
-                    imp::unmap(port);
+                    imp::unmap(local, port);
                 }
             })
             .ok();
@@ -146,13 +146,35 @@ mod imp {
     use super::*;
     use igd_next::{search_gateway, PortMappingProtocol, SearchOptions};
 
-    fn gateway() -> Result<igd_next::Gateway, String> {
-        search_gateway(SearchOptions { timeout: Some(Duration::from_secs(4)), ..SearchOptions::default() })
-            .map_err(|e| format!("no UPnP router found: {e}"))
+    /// Finds the router. The search is sent from the home-network address on purpose: with
+    /// Tailscale, Hyper-V or VPN adapters present, a search from 0.0.0.0 may leave through the
+    /// wrong adapter and never reach the router. If the usual multicast search gets no answer,
+    /// ask the likely router address (x.y.z.1) directly; many routers answer that too.
+    fn gateway(local: SocketAddr) -> Result<igd_next::Gateway, String> {
+        let bind: SocketAddr = SocketAddr::new(local.ip(), 0);
+        let opts = |to: SocketAddr| SearchOptions {
+            bind_addr: bind,
+            broadcast_address: to,
+            timeout: Some(Duration::from_secs(4)),
+            ..SearchOptions::default()
+        };
+        let multicast = search_gateway(opts("239.255.255.250:1900".parse().unwrap()));
+        if let Ok(gw) = multicast {
+            return Ok(gw);
+        }
+        let first_err = multicast.err().map(|e| e.to_string()).unwrap_or_default();
+        if let IpAddr::V4(v4) = local.ip() {
+            let o = v4.octets();
+            let router = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], 1)), 1900);
+            if let Ok(gw) = search_gateway(opts(router)) {
+                return Ok(gw);
+            }
+        }
+        Err(format!("no UPnP router answered from {} ({first_err})", local.ip()))
     }
 
     pub fn map(local: SocketAddr, port: u16) -> RouterState {
-        let gw = match gateway() {
+        let gw = match gateway(local) {
             Ok(g) => g,
             Err(e) => return RouterState::Failed(e),
         };
@@ -173,8 +195,8 @@ mod imp {
         }
     }
 
-    pub fn unmap(port: u16) {
-        if let Ok(gw) = gateway() {
+    pub fn unmap(local: SocketAddr, port: u16) {
+        if let Ok(gw) = gateway(local) {
             let _ = gw.remove_port(PortMappingProtocol::TCP, port);
         }
     }
