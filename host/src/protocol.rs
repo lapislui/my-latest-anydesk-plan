@@ -11,7 +11,8 @@
 //! Then host -> phone messages:  u32 payload_len, u8 type, u64 host_time_us, payload
 //!     type 0 video frame, 1 video keyframe (Annex-B H.264 access unit)
 //!     type 2 pong (the 8 bytes the phone sent)
-//!     type 3 audio: u32 sample_rate, u8 channels, then signed 16-bit little-endian PCM, interleaved
+//!     type 3 audio (older hosts): u32 sample_rate, u8 channels, then s16 little-endian PCM, interleaved
+//!     type 6 audio: u32 sample_rate, u8 channels, then one Opus packet (10 ms)
 //!     type 4 clipboard text from the PC (UTF-8)
 //!     type 5 host addresses, sent once right after the reply: UTF-8 lines "key=value\n" with
 //!            lan=<IP:port> always, ts=<Tailscale IP:port> and wan=<internet IP:port> when available
@@ -45,6 +46,7 @@ pub const TYPE_PONG: u8 = 2;
 pub const TYPE_AUDIO: u8 = 3;
 pub const TYPE_CLIPBOARD: u8 = 4;
 pub const TYPE_HOST_INFO: u8 = 5;
+pub const TYPE_AUDIO_OPUS: u8 = 6;
 
 /// Largest phone -> host payload we accept (clipboard text).
 pub const MAX_IN_PAYLOAD: usize = u16::MAX as usize;

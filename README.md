@@ -16,7 +16,7 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 1. Phase 1: LAN video proof (done)
 2. Phase 1.5: security: QR pairing, pinned TLS 1.3, automatic firewall rule (done)
 3. Phase 2: control from the phone (touch, keyboard, mouse), PC sound, shared clipboard, PC app (built, waiting for a test on real devices)
-4. Phase 3: away from home: Tailscale + router port (UPnP) routes, adaptive bitrate, brute-force guard (in progress); later Opus audio
+4. Phase 3: away from home: Tailscale + router port (UPnP) routes, adaptive bitrate, brute-force guard, Opus audio (built, testing)
 5. Phase 4: game mode: virtual display, virtual gamepads, on-screen controls, HEVC, mute PC speakers via a virtual audio device
 6. Phase 5: game library: Steam/Epic import, cover art, launch from phone
 7. Phase 6: polish: background service (control UAC prompts and the lock screen), auto-update, file transfer, multi-monitor
@@ -87,6 +87,6 @@ Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that fold
 
 TLS 1.3. Phone sends `RPH3` + kind (1 = token, 2 = pairing) + fields; host answers `RPH3` + status.
 
-Host → phone: `u32 len, u8 type, u64 host_time_us, payload`. Types: 0 video, 1 keyframe, 2 pong, 3 audio (`u32 rate, u8 channels, s16le PCM`), 4 clipboard text.
+Host → phone: `u32 len, u8 type, u64 host_time_us, payload`. Types: 0 video, 1 keyframe, 2 pong, 3 audio (`u32 rate, u8 channels, s16le PCM`, older hosts), 4 clipboard text, 5 host addresses, 6 Opus audio (`u32 rate, u8 channels, packet`).
 
 Phone → host: `u8 kind, u16 len, payload`. Kinds: 1 ping, 2 mouse move, 3 mouse position, 4 button, 5 scroll, 6 key (Windows VK), 7 text, 8 clipboard. Details in `host/src/protocol.rs` and `docs/ai-studio-prompt.md`.

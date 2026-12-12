@@ -123,8 +123,9 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
 - type 0 = video frame, type 1 = video keyframe. Payload = exactly one complete H.264 access unit in
   Annex-B format (00 00 00 01 start codes). Keyframes start with SPS and PPS NAL units.
 - type 2 = pong. Payload = the 8 bytes the phone sent in its ping. Round-trip time = now minus that value.
-- type 3 = audio. Payload = u32 sampleRate (big-endian), u8 channels, then PCM samples as signed 16-bit
-  LITTLE-endian, interleaved. Normally 48000 Hz, 2 channels, 10 ms per message (1920 PCM bytes).
+- type 3 = raw PCM audio from older PC versions: skip it.
+- type 6 = audio. Payload = u32 sampleRate (big-endian), u8 channels, then one Opus packet (10 ms of sound;
+  usually 48000 Hz, 2 channels). See SOUND.
 - type 4 = clipboard text copied on the PC, UTF-8.
 - type 5 = the PC's current addresses, sent once right after the OK reply: UTF-8 lines "key=value" separated
   by "\n", keys lan, ts and wan (ts and wan only when available). Save lan as lanAddress, ts as
@@ -230,17 +231,32 @@ Bluetooth or USB mouse:
 SOUND
 ==================================================
 
-- When "Play PC sound" is on, create an AudioTrack with AudioTrack.Builder: AudioAttributes USAGE_MEDIA,
-  CONTENT_TYPE_MUSIC; AudioFormat ENCODING_PCM_16BIT, the message's sample rate, CHANNEL_OUT_STEREO
-  (CHANNEL_OUT_MONO if channels = 1); setPerformanceMode(PERFORMANCE_MODE_LOW_LATENCY); TRANSFER_MODE_STREAM;
-  buffer size = max(AudioTrack.getMinBufferSize(...), 4 * 1920). Recreate it if the rate or channels change.
-- The network thread never blocks on audio: it offers each PCM block to an ArrayBlockingQueue(32) and drops it
-  if full. A dedicated audio thread takes blocks and calls audioTrack.write(bytes, 0, len) (blocking).
-  The PCM bytes are already little-endian 16-bit, so write them unchanged.
-- Keep latency low: if more than 6 blocks (60 ms) are waiting, drop the oldest until 2 remain, and count
-  the drops. Call play() after the first block arrives.
-- The toolbar's Sound button mutes by pausing the AudioTrack and dropping incoming blocks (the PC keeps sending).
-- Release the AudioTrack when the stream screen closes.
+The PC sends sound as Opus (message type 6): 48000 Hz, 2 channels, one Opus packet per message, each 10 ms
+of audio. (Message type 3, raw PCM, comes only from older PC versions: ignore it.)
+
+- When "Play PC sound" is on, create one MediaCodec decoder with MediaCodec.createDecoderByType("audio/opus")
+  and a MediaFormat.createAudioFormat("audio/opus", sampleRate, channels) with these three buffers
+  (ByteBuffer.wrap(...), position 0):
+  - "csd-0": the 19-byte OpusHead: ASCII "OpusHead", byte 1 (version), byte channels, u16 pre-skip = 120
+    LITTLE-endian, u32 input sample rate = 48000 LITTLE-endian, u16 output gain = 0, byte 0 (mapping family).
+  - "csd-1": 8 bytes, the codec delay in nanoseconds = 120 * 1_000_000_000 / 48000 = 2_500_000, as a long in
+    ByteOrder.nativeOrder().
+  - "csd-2": 8 bytes, the seek pre-roll in nanoseconds = 80_000_000, as a long in ByteOrder.nativeOrder().
+  Configure it with no surface and start it. Recreate it if the sample rate or channel count changes.
+- Create an AudioTrack with AudioTrack.Builder: AudioAttributes USAGE_MEDIA, CONTENT_TYPE_MUSIC; AudioFormat
+  ENCODING_PCM_16BIT, the sample rate, CHANNEL_OUT_STEREO (CHANNEL_OUT_MONO if channels = 1);
+  setPerformanceMode(PERFORMANCE_MODE_LOW_LATENCY); TRANSFER_MODE_STREAM;
+  buffer size = max(AudioTrack.getMinBufferSize(...), 4 * 1920).
+- The network thread never blocks on audio: it offers each Opus packet to an ArrayBlockingQueue(32) and drops
+  it if full. A dedicated audio thread takes packets and, for each one: dequeueInputBuffer (5 ms timeout;
+  drop the packet if none), copy the packet in, queueInputBuffer with presentationTimeUs = arrival time;
+  then drain every ready output buffer with dequeueOutputBuffer(info, 0), copy info.size bytes of 16-bit PCM
+  out, releaseOutputBuffer(index, false), and audioTrack.write(bytes, 0, size) (blocking). Ignore
+  INFO_OUTPUT_FORMAT_CHANGED and INFO_TRY_AGAIN_LATER.
+- Keep latency low: if more than 6 packets (60 ms) are waiting in the queue, drop the oldest until 2 remain,
+  and count the drops. Call play() after the first decoded PCM is written.
+- The toolbar's Sound button mutes by pausing the AudioTrack and dropping incoming packets (the PC keeps sending).
+- Stop and release the decoder and the AudioTrack when the stream screen closes or the connection drops.
 
 ==================================================
 CLIPBOARD

@@ -510,10 +510,10 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         }
 
         if let Some(a) = &audio {
-            while let Ok(pcm) = a.packets.try_recv() {
-                let payload = protocol::audio_payload(audio::SAMPLE_RATE, audio::CHANNELS, &pcm);
+            while let Ok(opus) = a.packets.try_recv() {
+                let payload = protocol::audio_payload(audio::SAMPLE_RATE, audio::CHANNELS, &opus);
                 let t = Instant::now();
-                if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_AUDIO, now_us(epoch), &payload)) {
+                if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_AUDIO_OPUS, now_us(epoch), &payload)) {
                     return Err(send_failed(e));
                 }
                 adapter.add_blocked(t.elapsed());
