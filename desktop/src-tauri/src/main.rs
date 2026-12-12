@@ -44,6 +44,12 @@ struct Status {
     mbps: Option<f64>,
     pairing: Option<Pairing>,
     error: Option<String>,
+    /// Tailscale address (IP:port) when Tailscale runs on this PC.
+    tailscale: Option<String>,
+    /// Internet address (IP:port) when the router forwards the port.
+    internet: Option<String>,
+    /// One-line description of the router port state.
+    router: Option<String>,
 }
 
 struct Shared {
@@ -59,7 +65,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--setup-firewall") {
         let port = args.get(i + 2).and_then(|p| p.parse().ok()).unwrap_or(47900);
-        std::process::exit(match firewall::install(port) {
+        let internet = args.iter().any(|a| a == "any");
+        std::process::exit(match firewall::install(port, internet) {
             Ok(()) => 0,
             Err(_) => 1,
         });
@@ -226,6 +233,11 @@ fn on_event(app: &AppHandle, event: Event) {
             log_line(app, "pairing open: scan the QR code with the phone app".into());
             update(app, |s| s.pairing = Some(Pairing { link, qr_svg, expires_at_ms }));
         }
+        Event::Reach { tailscale, internet, router } => update(app, |s| {
+            s.tailscale = tailscale;
+            s.internet = internet;
+            s.router = Some(router);
+        }),
         Event::PairingClosed => update(app, |s| s.pairing = None),
         Event::Paired { name } => {
             log_line(app, format!("paired with {name}"));

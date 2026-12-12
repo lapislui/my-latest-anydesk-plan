@@ -17,7 +17,7 @@ fn main() {
 
     if cfg.setup_firewall {
         // Elevated copy started by firewall::ensure.
-        match firewall::install(cfg.port) {
+        match firewall::install(cfg.port, cfg.firewall_internet) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("firewall setup failed: {e}");
@@ -60,6 +60,8 @@ fn print_event(e: Event) {
             }
             println!("[host] or paste this link in the app:\n{link}\n");
         }
+        // The engine logs reachability changes as they happen.
+        Event::Reach { .. } => {}
         Event::PairingClosed => println!("[host] pairing closed. To pair another phone, restart with --pair"),
         Event::Paired { name } => println!("[host] paired with {name}"),
         Event::Connected { name, peer } => println!("[host] {name} connected from {peer}"),

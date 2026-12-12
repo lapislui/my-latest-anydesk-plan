@@ -13,6 +13,7 @@ pub mod identity;
 pub mod input;
 pub mod pairing;
 pub mod protocol;
+pub mod reach;
 pub mod tls;
 
 pub use config::Config;

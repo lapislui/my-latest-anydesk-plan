@@ -36,12 +36,17 @@ impl PairingWindow {
         self.is_open() && constant_time_eq(&self.secret, secret)
     }
 
-    pub fn link(&self, address: &str, fingerprint: &str, host_name: &str) -> String {
+    /// `tailscale` and `internet` are extra addresses the phone can use away from home.
+    pub fn link(&self, address: &str, fingerprint: &str, host_name: &str, tailscale: Option<&str>, internet: Option<&str>) -> String {
         let name: String = host_name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect();
-        format!(
-            "rph://pair?a={address}&f={fingerprint}&s={}&n={name}",
-            hex(&self.secret)
-        )
+        let mut link = format!("rph://pair?a={address}&f={fingerprint}&s={}&n={name}", hex(&self.secret));
+        if let Some(t) = tailscale {
+            link.push_str(&format!("&t={t}"));
+        }
+        if let Some(w) = internet {
+            link.push_str(&format!("&w={w}"));
+        }
+        link
     }
 }
 
@@ -78,9 +83,11 @@ mod tests {
     #[test]
     fn link_and_qr() {
         let w = PairingWindow::open().unwrap();
-        let link = w.link("192.168.1.18:47900", &"ab".repeat(32), "KEVAL-LAPTOP & co");
+        let link = w.link("192.168.1.18:47900", &"ab".repeat(32), "KEVAL-LAPTOP & co", None, None);
         assert!(link.starts_with("rph://pair?a=192.168.1.18:47900&f=abab"));
         assert!(link.ends_with("&n=KEVAL-LAPTOPco"));
+        let link = w.link("192.168.1.18:47900", "f", "PC", Some("100.80.1.2:47900"), Some("103.176.11.142:47900"));
+        assert!(link.ends_with("&n=PC&t=100.80.1.2:47900&w=103.176.11.142:47900"));
         assert!(qr_for_console(&link).unwrap().lines().count() > 20);
     }
 }

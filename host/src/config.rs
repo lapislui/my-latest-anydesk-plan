@@ -48,6 +48,10 @@ pub struct Config {
     pub no_input: bool,
     /// Don't sync the clipboard.
     pub no_clipboard: bool,
+    /// Ask the router (UPnP) to forward the port so the phone can connect over the internet.
+    pub router_port: bool,
+    /// Internal: firewall scope for --setup-firewall (true = any address).
+    pub firewall_internet: bool,
 }
 
 impl Default for Config {
@@ -66,6 +70,8 @@ impl Default for Config {
             no_audio: false,
             no_input: false,
             no_clipboard: false,
+            router_port: true,
+            firewall_internet: false,
         }
     }
 }
@@ -89,6 +95,7 @@ OPTIONS:
     --no-audio          Don't send PC sound
     --no-input          View only: ignore mouse and keyboard from the phone
     --no-clipboard      Don't sync the clipboard
+    --no-router-port    Don't open a port on the router (Tailscale and home Wi-Fi still work)
     -h, --help          Show this help
 ";
 
@@ -104,6 +111,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--no-audio" => { cfg.no_audio = true; continue; }
             "--no-input" => { cfg.no_input = true; continue; }
             "--no-clipboard" => { cfg.no_clipboard = true; continue; }
+            "--no-router-port" => { cfg.router_port = false; continue; }
             _ => {}
         }
         let value = args
@@ -112,6 +120,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
         match flag.as_str() {
             "--port" => cfg.port = parse_num(&flag, &value, 1, 65535)? as u16,
             "--ffmpeg" => cfg.ffmpeg = value,
+            "--firewall-scope" => cfg.firewall_internet = value == "any",
             "--bitrate" => cfg.bitrate_mbps = parse_num(&flag, &value, 1, 200)?,
             "--fps" => cfg.fps = parse_num(&flag, &value, 1, 240)?,
             "--display" => cfg.display = parse_num(&flag, &value, 0, 15)?,

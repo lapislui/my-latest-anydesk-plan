@@ -16,7 +16,7 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 1. Phase 1: LAN video proof (done)
 2. Phase 1.5: security: QR pairing, pinned TLS 1.3, automatic firewall rule (done)
 3. Phase 2: control from the phone (touch, keyboard, mouse), PC sound, shared clipboard, PC app (built, waiting for a test on real devices)
-4. Phase 3: internet: QUIC, IPv6/UPnP reachability, dynamic DNS, FEC, adaptive bitrate, Opus audio
+4. Phase 3: away from home: Tailscale + router port (UPnP) routes, adaptive bitrate, brute-force guard (in progress); later Opus audio
 5. Phase 4: game mode: virtual display, virtual gamepads, on-screen controls, HEVC, mute PC speakers via a virtual audio device
 6. Phase 5: game library: Steam/Epic import, cover art, launch from phone
 7. Phase 6: polish: background service (control UAC prompts and the lock screen), auto-update, file transfer, multi-monitor
@@ -39,6 +39,15 @@ Everything between the PC and the phone is encrypted with TLS 1.3, and the PC on
 1. Paste `docs/ai-studio-prompt.md` into Google AI Studio and build the APK there.
 2. Open Remote Play → **Scan QR code** → point it at the PC window. It pairs and starts streaming.
 3. Next time just tap **Connect**.
+
+### Away from home (Phase 3)
+
+The phone tries three routes in order: home Wi-Fi, then Tailscale, then a port on your home router.
+
+- **Tailscale (recommended):** install Tailscale on the PC and on the phone, sign in with the same account. Works on mobile data and behind any router, opens nothing to the internet.
+- **Router port:** the PC app asks the router (UPnP) to forward port 47900. If your internet provider shares one address between many homes, this can't work and the PC app says so under "Away from home". Turn it off in Settings if you only want Tailscale.
+- Strangers who find the open port can't get in: pinned TLS 1.3 plus the 256-bit device token, and an address that fails 5 times in 10 minutes is ignored.
+- Over Tailscale or the internet the stream starts at 8 Mbit/s and adjusts to the connection.
 
 ### Using it
 

@@ -1,4 +1,4 @@
-Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket on home Wi-Fi. It shows the PC screen full screen with the lowest possible latency, plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, and shares the clipboard both ways.
+Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through Tailscale (a separate VPN app the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency, plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, and shares the clipboard both ways.
 
 Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 26, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET only (the QR scanner below needs no camera permission).
 
@@ -20,7 +20,8 @@ SCREENS
 
 2. Home screen, paired:
    - Text: "Paired with <hostName>. The connection is encrypted and only this phone is allowed in."
-   - Editable field with the PC address (IP:port), pre-filled, in case the PC's IP changes. Save it if edited.
+   - The saved routes, one per line: "Home Wi-Fi: <lan>", "Tailscale: <ts>" and "Internet: <wan>" (only the
+     ones that are saved). An "Edit" button lets the user correct the home Wi-Fi address (IP:port).
    - Button "Connect" opens the stream screen.
    - Button "Unpair and pair again" deletes the saved pairing.
    - A "Settings" section, saved in SharedPreferences:
@@ -54,9 +55,11 @@ SCREENS
 PAIRING LINK (what the QR code contains)
 ==================================================
 
-rph://pair?a=<IP:port>&f=<fingerprint>&s=<secret>&n=<hostName>
+rph://pair?a=<IP:port>&f=<fingerprint>&s=<secret>&n=<hostName>[&t=<IP:port>][&w=<IP:port>]
 
-- a: PC address, e.g. 192.168.1.18:47900 (port defaults to 47900 if missing)
+- a: PC address on the home network, e.g. 192.168.1.18:47900 (port defaults to 47900 if missing)
+- t: optional, the PC's Tailscale address, e.g. 100.101.102.103:47900
+- w: optional, the home router's internet address with the forwarded port, e.g. 103.176.11.142:47900
 - f: SHA-256 of the PC's TLS certificate, 64 lowercase hex characters
 - s: one-time pairing secret, 32 hex characters = 16 bytes
 - n: PC name (letters, digits, dashes)
@@ -66,7 +69,8 @@ Reject the link if the scheme is not "rph", the host part is not "pair", f is no
 STORAGE
 ==================================================
 
-Save: address, fingerprint, hostName, and a 32-byte device token.
+Save: lanAddress (from a), tailscaleAddress (from t, may be empty), internetAddress (from w, may be empty),
+fingerprint, hostName, and a 32-byte device token.
 - The token is created with SecureRandom when pairing starts, and is only saved after the PC answers status 0.
 - Encrypt the token with an AES-256-GCM key kept in the Android Keystore
   (KeyGenParameterSpec, alias "rph_token_key", BLOCK_MODE_GCM, ENCRYPTION_PADDING_NONE).
@@ -76,7 +80,16 @@ Save: address, fingerprint, hostName, and a 32-byte device token.
 CONNECTION (TLS 1.3 with a pinned certificate)
 ==================================================
 
-1. Open a plain TCP Socket to the address: 5 s connect timeout, TCP_NODELAY on, receive buffer 1 MB, read timeout 10 s.
+0. ROUTES. Try the saved addresses in this order and use the first that completes steps 1 to 6:
+   home Wi-Fi (lanAddress, connect timeout 1.5 s), then Tailscale (tailscaleAddress, 4 s), then internet
+   (internetAddress, 5 s). Skip empty ones. While trying, show "Connecting via home Wi-Fi…", "…via
+   Tailscale…", "…via internet…". Remember the route that worked and show it in the stats overlay.
+   A pinned-certificate mismatch or a status 1–4 answer stops the search at once (show that error).
+   If every route fails, show: "Couldn't reach <hostName>. At home: use the same Wi-Fi as the PC. Away
+   from home: turn on Tailscale on this phone (same account as the PC), or check 'Away from home' in the
+   PC app." Pairing always uses the a address (pairing is done at home). Auto-reconnect uses the same
+   order.
+1. Open a plain TCP Socket to the address: the route's connect timeout, TCP_NODELAY on, receive buffer 1 MB, read timeout 10 s.
 2. Wrap it with SSLSocketFactory.createSocket(socket, host, port, true). Set enabledProtocols = ["TLSv1.3"].
 3. Use an SSLContext("TLS") initialised with a custom X509TrustManager that trusts exactly one certificate:
    in checkServerTrusted compute SHA-256 of chain[0].getEncoded(), lowercase hex, and compare with the saved
@@ -113,6 +126,12 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
 - type 3 = audio. Payload = u32 sampleRate (big-endian), u8 channels, then PCM samples as signed 16-bit
   LITTLE-endian, interleaved. Normally 48000 Hz, 2 channels, 10 ms per message (1920 PCM bytes).
 - type 4 = clipboard text copied on the PC, UTF-8.
+- type 5 = the PC's current addresses, sent once right after the OK reply: UTF-8 lines "key=value" separated
+  by "\n", keys lan, ts and wan (ts and wan only when available). Save lan as lanAddress, ts as
+  tailscaleAddress and wan as internetAddress; when ts or wan is missing, keep the saved value. This keeps
+  the routes up to date without pairing again (for example when the home internet address changes).
+  The PC also starts at a lower quality when the phone connects over Tailscale or the internet; nothing
+  to do on the phone for that.
 
 ==================================================
 MESSAGES TO THE PC (inside TLS)
@@ -281,7 +300,7 @@ STATS OVERLAY (refresh once per second, when enabled)
 - received fps, shown fps, Mbit/s, dropped video frames
 - reconnect count for this session
 - average and maximum decode time in ms (render time minus presentationTimeUs)
-- network round-trip time in ms
+- network round-trip time in ms, and the route in use (home Wi-Fi, Tailscale or internet)
 - audio: on/off, blocks waiting (in ms), dropped blocks
 - decoder name, which low-latency option (a, b or c) was accepted, and whether FEATURE_LowLatency is supported
 

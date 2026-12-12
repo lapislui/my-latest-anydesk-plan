@@ -25,6 +25,13 @@ function renderStatus(s) {
   $("retry").hidden = s.state !== "stopped";
   $("pair").disabled = s.state === "starting" || s.state === "stopped";
 
+  $("reach-ts").textContent = s.tailscale
+    ? `Tailscale: ready at ${s.tailscale}. Works from anywhere when Tailscale is on in the phone.`
+    : "Tailscale: not running on this PC. Install and sign in to Tailscale to connect from anywhere.";
+  $("reach-router").textContent = s.router
+    ? s.router.charAt(0).toUpperCase() + s.router.slice(1)
+    : "Router port: checking…";
+
   $("error").hidden = !s.error;
   $("error").textContent = s.error || "";
 
@@ -105,6 +112,7 @@ $("settings").addEventListener("submit", async (e) => {
     control: f.elements.control.checked,
     clipboard: f.elements.clipboard.checked,
     start_with_windows: f.elements.start_with_windows.checked,
+    router_port: f.elements.router_port.checked,
   };
   $("settings-msg").textContent = "Saving…";
   try {

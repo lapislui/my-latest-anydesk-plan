@@ -51,6 +51,13 @@ impl Adapter {
         Adapter { levels, idx: 0, last_change: now, window_start: now, blocked: Duration::ZERO, calm: 0 }
     }
 
+    /// Starts at the highest level at or below `mbps` (used for mobile-data connections).
+    pub fn start_at_most(&mut self, mbps: u32) {
+        while self.idx + 1 < self.levels.len() && self.levels[self.idx].mbps > mbps {
+            self.idx += 1;
+        }
+    }
+
     pub fn current(&self) -> Level {
         self.levels[self.idx]
     }
@@ -102,6 +109,13 @@ mod tests {
         let a = Adapter::new(20, 60, Instant::now());
         let v: Vec<(u32, u32)> = a.levels.iter().map(|l| (l.mbps, l.fps)).collect();
         assert_eq!(v, vec![(20, 60), (12, 60), (8, 60), (5, 30), (3, 30)]);
+    }
+
+    #[test]
+    fn start_lower_for_remote() {
+        let mut a = Adapter::new(20, 60, Instant::now());
+        a.start_at_most(8);
+        assert_eq!(a.current(), Level { mbps: 8, fps: 60 });
     }
 
     #[test]

@@ -3,14 +3,25 @@
 //! On startup the host checks for its rule. If it is missing, it relaunches itself with
 //! `--setup-firewall` through Windows' normal "Do you want to allow this app…" (UAC) prompt.
 //! That elevated copy removes any older rule on our port and adds one scoped to:
-//!   this program only, TCP on our port, Private networks only, local subnet only.
+//!   this program only, TCP on our port, Private networks only, and remote addresses limited to
+//!   the home network and Tailscale, or (when the router port is on) any address.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const RULE_NAME: &str = "Remote Play host";
 
+/// Marker stored in the rule's description so we can tell which scope it has.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn scope_tag(internet: bool) -> &'static str {
+    if internet {
+        "rph-scope:any"
+    } else {
+        "rph-scope:home"
+    }
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::RULE_NAME;
+    use super::{scope_tag, RULE_NAME};
     use std::process::{Command, Stdio};
 
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
@@ -35,31 +46,35 @@ mod imp {
     }
 
     /// True if our rule exists, is enabled, and points at this exe and port.
-    pub fn rule_ok(port: u16) -> bool {
+    pub fn rule_ok(port: u16, internet: bool) -> bool {
         let Ok(exe) = exe_path() else { return false };
         let script = format!(
             "$r = Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }}; \
-             if (-not $r) {{ exit 1 }}; \
+             if (-not $r -or @($r).Count -ne 1 -or $r.Description -ne '{tag}') {{ exit 1 }}; \
              $app = ($r | Get-NetFirewallApplicationFilter).Program; \
              $port = ($r | Get-NetFirewallPortFilter).LocalPort; \
              if ($app -ieq {exe} -and \"$port\" -eq '{port}') {{ exit 0 }} else {{ exit 1 }}",
             name = ps_quote(RULE_NAME),
             exe = ps_quote(&exe),
+            tag = scope_tag(internet),
         );
         matches!(powershell(&script), Ok(o) if o.status.success())
     }
 
     /// Runs elevated: replaces any rule on our port with the scoped one.
-    pub fn install(port: u16) -> Result<(), String> {
+    pub fn install(port: u16, internet: bool) -> Result<(), String> {
         let exe = exe_path()?;
+        // Home network + Tailscale only, unless the router forwards the port from the internet.
+        let remote = if internet { "Any" } else { "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48" };
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
              Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
              Get-NetFirewallPortFilter -Protocol TCP | Where-Object {{ $_.LocalPort -eq '{port}' }} | Get-NetFirewallRule | Remove-NetFirewallRule; \
              New-NetFirewallRule -DisplayName {name} -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} \
-               -Program {exe} -Profile Private -RemoteAddress LocalSubnet | Out-Null",
+               -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null",
             name = ps_quote(RULE_NAME),
             exe = ps_quote(&exe),
+            tag = scope_tag(internet),
         );
         let out = powershell(&script).map_err(|e| format!("could not run PowerShell: {e}"))?;
         if out.status.success() {
@@ -70,11 +85,12 @@ mod imp {
     }
 
     /// Shows the Windows permission prompt and runs `install` in an elevated copy of the host.
-    pub fn request_install(port: u16) -> Result<(), String> {
+    pub fn request_install(port: u16, internet: bool) -> Result<(), String> {
         let exe = exe_path()?;
         let script = format!(
-            "try {{ $p = Start-Process -FilePath {exe} -ArgumentList '--setup-firewall','--port','{port}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 5 }}",
+            "try {{ $p = Start-Process -FilePath {exe} -ArgumentList '--setup-firewall','--port','{port}','--firewall-scope','{scope}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 5 }}",
             exe = ps_quote(&exe),
+            scope = if internet { "any" } else { "home" },
         );
         let out = powershell(&script).map_err(|e| format!("could not run PowerShell: {e}"))?;
         match out.status.code() {
@@ -100,13 +116,13 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn rule_ok(_port: u16) -> bool {
+    pub fn rule_ok(_port: u16, _internet: bool) -> bool {
         true
     }
-    pub fn install(_port: u16) -> Result<(), String> {
+    pub fn install(_port: u16, _internet: bool) -> Result<(), String> {
         Err("firewall setup is only needed on Windows".into())
     }
-    pub fn request_install(_port: u16) -> Result<(), String> {
+    pub fn request_install(_port: u16, _internet: bool) -> Result<(), String> {
         Ok(())
     }
     pub fn public_networks() -> Vec<String> {
@@ -117,11 +133,15 @@ mod imp {
 pub use imp::install;
 
 /// Called on normal startup. Never fatal: reports what to do through `log` if something is off.
-pub fn ensure(port: u16, log: &dyn Fn(String)) {
-    if !imp::rule_ok(port) {
-        log("adding the firewall rule: click Yes on the Windows prompt".into());
-        match imp::request_install(port) {
-            Ok(()) if imp::rule_ok(port) => log("firewall rule added (this program, Private networks, home network only)".into()),
+pub fn ensure(port: u16, internet: bool, log: &dyn Fn(String)) {
+    if !imp::rule_ok(port, internet) {
+        log("updating the firewall rule: click Yes on the Windows prompt".into());
+        match imp::request_install(port, internet) {
+            Ok(()) if imp::rule_ok(port, internet) => log(if internet {
+                "firewall rule set (this program only, Private networks; open to the internet through the router port)".into()
+            } else {
+                "firewall rule set (this program only, Private networks, home network and Tailscale only)".into()
+            }),
             Ok(()) => log("warning: firewall rule could not be confirmed; if the phone cannot connect, restart Remote Play".into()),
             Err(e) => log(format!("warning: firewall rule not added ({e}); the phone may not be able to connect. Restart Remote Play to try again")),
         }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rustls::ServerConfig;
 
 use crate::adapt::Adapter;
+use crate::reach::{self, Guard, RouterPort, RouterState};
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
 use crate::config::{CapturePath, Config};
@@ -29,7 +30,9 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
 /// If no frame arrives for this long mid-stream, the encoder is treated as dead.
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// A connecting device must finish TLS and say who it is within this time.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(6);
+/// Phones connecting from outside the home network start at this quality (Mbit/s).
+const REMOTE_START_MBPS: u32 = 8;
 /// If the phone stops reading for this long, drop it. Quality drops long before this.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Pause after a rejected device, which slows down anyone guessing.
@@ -43,6 +46,8 @@ const STREAM_TICK: Duration = Duration::from_millis(2);
 pub enum Event {
     /// Ready for phones at `address` (LAN IP:port).
     Listening { address: String, fingerprint: String },
+    /// How the PC can be reached from outside the home Wi-Fi changed.
+    Reach { tailscale: Option<String>, internet: Option<String>, router: String },
     /// A phone can pair by scanning `link` as a QR code, until `expires_in` runs out.
     PairingOpen { link: String, expires_in: Duration },
     PairingClosed,
@@ -127,13 +132,37 @@ struct State<'a> {
     /// Capture path that worked last time, so later sessions skip paths that fail on this PC
     /// (on hybrid-graphics laptops the direct path always fails).
     known_path: Option<CapturePath>,
+    port: u16,
+    router: Option<RouterPort>,
+    tailscale: Option<String>,
+    guard: Guard,
 }
 
 impl State<'_> {
+    /// Re-checks Tailscale (it may have been started or stopped) and reports changes.
+    fn refresh_reach(&mut self) {
+        let ts = reach::tailscale_ip().map(|ip| format!("{ip}:{}", self.port));
+        if ts != self.tailscale {
+            self.tailscale = ts;
+            self.report_reach();
+        }
+    }
+
+    fn internet(&self) -> Option<String> {
+        self.router.as_ref().and_then(|r| r.state().public_address().map(str::to_string))
+    }
+
+    fn report_reach(&self) {
+        let router = self.router.as_ref().map(|r| r.state()).unwrap_or(RouterState::Off).describe();
+        (self.sink)(Event::Reach { tailscale: self.tailscale.clone(), internet: self.internet(), router });
+    }
+
     fn open_pairing(&mut self) {
+        self.refresh_reach();
         match PairingWindow::open() {
             Ok(w) => {
-                let link = w.link(&self.address, &self.fingerprint, &host_name());
+                let internet = self.internet();
+                let link = w.link(&self.address, &self.fingerprint, &host_name(), self.tailscale.as_deref(), internet.as_deref());
                 self.window = Some(w);
                 (self.sink)(Event::PairingOpen { link, expires_in: pairing::WINDOW });
             }
@@ -179,21 +208,51 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
     let id = HostIdentity::load_or_create(&dir).map_err(|e| format!("host identity in {}: {e}", dir.display()))?;
     let tls_cfg = tls::server_config(&id)?;
     if !cfg.no_firewall {
-        firewall::ensure(cfg.port, &*log);
+        firewall::ensure(cfg.port, cfg.router_port, &*log);
     }
 
     let listener = TcpListener::bind(("0.0.0.0", cfg.port))
         .map_err(|e| format!("cannot listen on port {} (is Remote Play already running?): {e}", cfg.port))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let address = match lan_ip() {
+    let local_ip = lan_ip();
+    let address = match local_ip {
         Some(ip) => format!("{ip}:{}", cfg.port),
         None => {
             log("could not detect this PC's home-network address; run 'ipconfig' to find it".into());
             format!("0.0.0.0:{}", cfg.port)
         }
     };
-    let mut st = State { sink, log: Arc::clone(&log), address, fingerprint: id.fingerprint(), window: None, known_path: None };
+    let router = match (cfg.router_port, local_ip) {
+        (true, Some(std::net::IpAddr::V4(v4))) => {
+            let s = Arc::clone(sink);
+            let port = cfg.port;
+            Some(RouterPort::start(v4, cfg.port, Arc::clone(&log), move |state| {
+                let tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{port}"));
+                let internet = state.public_address().map(str::to_string);
+                s(Event::Reach { tailscale, internet, router: state.describe() })
+            }))
+        }
+        _ => None,
+    };
+    let mut st = State {
+        sink,
+        log: Arc::clone(&log),
+        address,
+        fingerprint: id.fingerprint(),
+        window: None,
+        known_path: None,
+        port: cfg.port,
+        router,
+        tailscale: None,
+        guard: Guard::new(),
+    };
     sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
+    st.tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{}", cfg.port));
+    match &st.tailscale {
+        Some(t) => log(format!("Tailscale found: phones on your tailnet can connect at {t}")),
+        None => log("Tailscale is not running on this PC; install it to connect from anywhere without opening router ports".into()),
+    }
+    st.report_reach();
     log(format!(
         "settings: {} Mbit/s, {} fps, display {}, capture path {}, sound {}, control {}, clipboard {}",
         cfg.bitrate_mbps,
@@ -230,20 +289,44 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
                 continue;
             }
         };
-        let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
+        let peer_addr = stream.peer_addr().ok();
+        let peer = peer_addr.map(|a| a.to_string()).unwrap_or_else(|| "?".into());
+        if let Some(a) = peer_addr {
+            if st.guard.blocked(a.ip(), Instant::now()) {
+                drop(stream); // too many failed attempts from this internet address
+                continue;
+            }
+        }
         // Re-read every time: the PC app may have removed a phone.
         let mut devices = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
         match admit(stream, &tls_cfg, &mut devices, &mut st) {
-            Ok((ch, name)) => {
-                sink(Event::Connected { name: name.clone(), peer });
-                let end = serve(ch, cfg, &mut st, cmds);
+            Ok((mut ch, name)) => {
+                st.refresh_reach();
+                let internet = st.internet();
+                let info = protocol::host_info(&st.address, st.tailscale.as_deref(), internet.as_deref());
+                if ch.send(&protocol::encode_message(protocol::TYPE_HOST_INFO, 0, &info)).is_err() {
+                    continue;
+                }
+                let remote = peer_addr.is_some_and(|a| !reach::is_private(a.ip()) || reach::is_tailscale(a.ip()));
+                let how = match peer_addr.map(|a| a.ip()) {
+                    Some(ip) if reach::is_tailscale(ip) => " over Tailscale",
+                    Some(ip) if !reach::is_private(ip) => " over the internet",
+                    _ => "",
+                };
+                sink(Event::Connected { name: name.clone(), peer: format!("{peer}{how}") });
+                let end = serve(ch, cfg, &mut st, cmds, remote);
                 let error = end.as_ref().err().cloned();
                 sink(Event::Disconnected { name, error });
                 if let Ok(SessionEnd::Stop) = end {
                     return Ok(());
                 }
             }
-            Err(e) => log(format!("rejected connection from {peer}: {e}")),
+            Err(e) => {
+                if let Some(a) = peer_addr {
+                    st.guard.failed(a.ip(), Instant::now());
+                }
+                log(format!("rejected connection from {peer}: {e}"))
+            }
         }
     }
 }
@@ -327,7 +410,16 @@ fn read_hello(ch: &mut TlsChannel, devices: &mut PairedDevices, st: &mut State) 
     }
 }
 
-fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>) -> Result<SessionEnd, String> {
+fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>, remote: bool) -> Result<SessionEnd, String> {
+    // Away from home (mobile data, other Wi-Fi) start at a safer quality; it rises if the link allows.
+    let mut adapter = Adapter::new(cfg.bitrate_mbps, cfg.fps, Instant::now());
+    let mut live = cfg.clone(); // settings the encoder runs with right now
+    if remote {
+        adapter.start_at_most(REMOTE_START_MBPS);
+        live.bitrate_mbps = adapter.current().mbps;
+        live.fps = adapter.current().fps;
+    }
+    let cfg = &live.clone();
     let epoch = Instant::now();
     let log = Arc::clone(&st.log);
     let started = match st.known_path {
@@ -356,8 +448,6 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     stats.add(&first);
     let mut last_frame = Instant::now();
     let mut restarts = Restarts::new();
-    let mut adapter = Adapter::new(cfg.bitrate_mbps, cfg.fps, Instant::now());
-    let mut live = cfg.clone(); // settings the encoder runs with right now
 
     loop {
         match encoder.frames.recv_timeout(STREAM_TICK) {

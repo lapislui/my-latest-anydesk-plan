@@ -13,6 +13,8 @@
 //!     type 2 pong (the 8 bytes the phone sent)
 //!     type 3 audio: u32 sample_rate, u8 channels, then signed 16-bit little-endian PCM, interleaved
 //!     type 4 clipboard text from the PC (UTF-8)
+//!     type 5 host addresses, sent once right after the reply: UTF-8 lines "key=value\n" with
+//!            lan=<IP:port> always, ts=<Tailscale IP:port> and wan=<internet IP:port> when available
 //!
 //! And phone -> host messages:   u8 kind, u16 payload_len, payload
 //!     kind 1 ping:           u64 phone_time_us
@@ -42,6 +44,7 @@ pub const TYPE_KEYFRAME: u8 = 1;
 pub const TYPE_PONG: u8 = 2;
 pub const TYPE_AUDIO: u8 = 3;
 pub const TYPE_CLIPBOARD: u8 = 4;
+pub const TYPE_HOST_INFO: u8 = 5;
 
 /// Largest phone -> host payload we accept (clipboard text).
 pub const MAX_IN_PAYLOAD: usize = u16::MAX as usize;
@@ -80,6 +83,17 @@ pub fn audio_payload(sample_rate: u32, channels: u8, pcm_le: &[u8]) -> Vec<u8> {
     p.push(channels);
     p.extend_from_slice(pcm_le);
     p
+}
+
+pub fn host_info(lan: &str, tailscale: Option<&str>, internet: Option<&str>) -> Vec<u8> {
+    let mut s = format!("lan={lan}\n");
+    if let Some(t) = tailscale {
+        s.push_str(&format!("ts={t}\n"));
+    }
+    if let Some(w) = internet {
+        s.push_str(&format!("wan={w}\n"));
+    }
+    s.into_bytes()
 }
 
 /// Takes every complete message from the front of `buf`. Incomplete bytes stay in `buf`.
@@ -165,5 +179,6 @@ mod tests {
     fn reply_and_audio_layout() {
         assert_eq!(reply(STATUS_BAD_CODE), b"RPH3\x03".to_vec());
         assert_eq!(audio_payload(48000, 2, &[1, 2]), vec![0, 0, 0xbb, 0x80, 2, 1, 2]);
+        assert_eq!(host_info("192.168.1.6:47900", Some("100.80.1.2:47900"), None), b"lan=192.168.1.6:47900\nts=100.80.1.2:47900\n".to_vec());
     }
 }

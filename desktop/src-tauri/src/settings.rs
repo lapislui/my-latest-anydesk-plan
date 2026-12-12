@@ -22,6 +22,8 @@ pub struct Settings {
     pub control: bool,
     pub clipboard: bool,
     pub start_with_windows: bool,
+    /// Open a port on the router (UPnP) so the phone can connect over the internet.
+    pub router_port: bool,
 }
 
 impl Default for Settings {
@@ -38,6 +40,7 @@ impl Default for Settings {
             control: true,
             clipboard: true,
             start_with_windows: true,
+            router_port: true,
         }
     }
 }
@@ -77,7 +80,12 @@ impl Settings {
             args.push("--ffmpeg".into());
             args.push(self.ffmpeg.trim().to_string());
         }
-        for (off, flag) in [(!self.sound, "--no-audio"), (!self.control, "--no-input"), (!self.clipboard, "--no-clipboard")] {
+        for (off, flag) in [
+            (!self.sound, "--no-audio"),
+            (!self.control, "--no-input"),
+            (!self.clipboard, "--no-clipboard"),
+            (!self.router_port, "--no-router-port"),
+        ] {
             if off {
                 args.push(flag.into());
             }
@@ -103,6 +111,8 @@ mod tests {
         let s = Settings { sound: false, control: false, fps: 30, ffmpeg: " C:\\ff\\ffmpeg.exe ".into(), ..Settings::default() };
         let c = s.to_config().unwrap();
         assert!(c.no_audio && c.no_input && !c.no_clipboard);
+        assert!(c.router_port);
+        assert!(!Settings { router_port: false, ..Settings::default() }.to_config().unwrap().router_port);
         assert_eq!(c.fps, 30);
         assert_eq!(c.ffmpeg, "C:\\ff\\ffmpeg.exe");
         assert!(Settings { fps: 0, ..Settings::default() }.to_config().is_err());
