@@ -4,8 +4,11 @@ const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 
 let pairingExpiresAt = 0;
+let currentSettings = null;
+let lastStatus = null;
 
 function renderStatus(s) {
+  lastStatus = s;
   $("dot").className = "dot " + s.state;
   const title = {
     starting: "Starting…",
@@ -25,12 +28,20 @@ function renderStatus(s) {
   $("retry").hidden = s.state !== "stopped";
   $("pair").disabled = s.state === "starting" || s.state === "stopped";
 
-  $("reach-ts").textContent = s.tailscale
-    ? `Tailscale: ready at ${s.tailscale}. Works from anywhere when Tailscale is on in the phone.`
-    : "Tailscale: not running on this PC. Install and sign in to Tailscale to connect from anywhere.";
-  $("reach-router").textContent = s.router
-    ? s.router.charAt(0).toUpperCase() + s.router.slice(1)
-    : "Router port: checking…";
+  const allow = currentSettings || {};
+  $("reach-ts").textContent = allow.allow_tailscale === false
+    ? "Tailscale: turned off in settings."
+    : s.tailscale
+      ? `Tailscale: ready at ${s.tailscale}. Works from anywhere when Tailscale is on in the phone.`
+      : "Tailscale: not running on this PC. Install and sign in to Tailscale to connect from anywhere.";
+  $("reach-router").textContent = allow.allow_internet === false
+    ? "Internet (router port): turned off in settings."
+    : s.router
+      ? s.router.charAt(0).toUpperCase() + s.router.slice(1)
+      : "Router port: checking…";
+  $("reach-lan").textContent = allow.allow_lan === false
+    ? "Home Wi-Fi: turned off in settings."
+    : "Home Wi-Fi: allowed.";
 
   $("error").hidden = !s.error;
   $("error").textContent = s.error || "";
@@ -88,6 +99,8 @@ function appendLog(line) {
 
 async function loadSettings() {
   const s = await invoke("get_settings");
+  currentSettings = s;
+  if (lastStatus) renderStatus(lastStatus);
   const f = $("settings");
   for (const [k, v] of Object.entries(s)) {
     const el = f.elements[k];
@@ -112,11 +125,14 @@ $("settings").addEventListener("submit", async (e) => {
     control: f.elements.control.checked,
     clipboard: f.elements.clipboard.checked,
     start_with_windows: f.elements.start_with_windows.checked,
-    router_port: f.elements.router_port.checked,
+    allow_lan: f.elements.allow_lan.checked,
+    allow_tailscale: f.elements.allow_tailscale.checked,
+    allow_internet: f.elements.allow_internet.checked,
   };
   $("settings-msg").textContent = "Saving…";
   try {
     await invoke("save_settings", { settings });
+    currentSettings = settings;
     $("settings-msg").textContent = "Saved.";
   } catch (err) {
     $("settings-msg").textContent = String(err);

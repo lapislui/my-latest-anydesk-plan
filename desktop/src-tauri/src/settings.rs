@@ -22,8 +22,13 @@ pub struct Settings {
     pub control: bool,
     pub clipboard: bool,
     pub start_with_windows: bool,
-    /// Open a port on the router (UPnP) so the phone can connect over the internet.
-    pub router_port: bool,
+    /// Allow phones on the same home network.
+    pub allow_lan: bool,
+    /// Allow phones through Tailscale.
+    pub allow_tailscale: bool,
+    /// Open a router port (UPnP) and allow phones from the internet.
+    #[serde(alias = "router_port")]
+    pub allow_internet: bool,
 }
 
 impl Default for Settings {
@@ -40,7 +45,9 @@ impl Default for Settings {
             control: true,
             clipboard: true,
             start_with_windows: true,
-            router_port: true,
+            allow_lan: true,
+            allow_tailscale: true,
+            allow_internet: true,
         }
     }
 }
@@ -84,7 +91,9 @@ impl Settings {
             (!self.sound, "--no-audio"),
             (!self.control, "--no-input"),
             (!self.clipboard, "--no-clipboard"),
-            (!self.router_port, "--no-router-port"),
+            (!self.allow_lan, "--no-lan"),
+            (!self.allow_tailscale, "--no-tailscale"),
+            (!self.allow_internet, "--no-internet"),
         ] {
             if off {
                 args.push(flag.into());
@@ -111,8 +120,10 @@ mod tests {
         let s = Settings { sound: false, control: false, fps: 30, ffmpeg: " C:\\ff\\ffmpeg.exe ".into(), ..Settings::default() };
         let c = s.to_config().unwrap();
         assert!(c.no_audio && c.no_input && !c.no_clipboard);
-        assert!(c.router_port);
-        assert!(!Settings { router_port: false, ..Settings::default() }.to_config().unwrap().router_port);
+        assert!(c.routes.lan && c.routes.tailscale && c.routes.internet);
+        let ts_only = Settings { allow_lan: false, allow_internet: false, ..Settings::default() }.to_config().unwrap();
+        assert_eq!(ts_only.routes.code(), "t");
+        assert!(Settings { allow_lan: false, allow_tailscale: false, allow_internet: false, ..Settings::default() }.to_config().is_err());
         assert_eq!(c.fps, 30);
         assert_eq!(c.ffmpeg, "C:\\ff\\ffmpeg.exe");
         assert!(Settings { fps: 0, ..Settings::default() }.to_config().is_err());
@@ -125,5 +136,8 @@ mod tests {
         assert_eq!(s.fps, 30);
         assert_eq!(s.port, 47900);
         assert!(s.start_with_windows);
+        // Settings saved by the previous version keep their router-port choice.
+        let old: Settings = serde_json::from_str(r#"{"router_port": false}"#).unwrap();
+        assert!(!old.allow_internet && old.allow_lan);
     }
 }

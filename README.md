@@ -45,6 +45,7 @@ Everything between the PC and the phone is encrypted with TLS 1.3, and the PC on
 The phone tries three routes in order: home Wi-Fi, then Tailscale, then a port on your home router.
 
 - **Tailscale (recommended):** install Tailscale on the PC and on the phone, sign in with the same account. Works on mobile data and behind any router, opens nothing to the internet.
+- **Choose the routes:** Settings → "Phones may connect through": Home Wi-Fi, Tailscale, Internet. The firewall rule opens only the ticked ones and the PC app refuses the others too.
 - **Router port:** the PC app asks the router (UPnP) to forward port 47900. If your internet provider shares one address between many homes, this can't work and the PC app says so under "Away from home". Turn it off in Settings if you only want Tailscale.
 - Strangers who find the open port can't get in: pinned TLS 1.3 plus the 256-bit device token, and an address that fails 5 times in 10 minutes is ignored.
 - Over Tailscale or the internet the stream starts at 8 Mbit/s and adjusts to the connection.

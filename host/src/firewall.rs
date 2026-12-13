@@ -9,19 +9,17 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const RULE_NAME: &str = "Remote Play host";
 
-/// Marker stored in the rule's description so we can tell which scope it has.
+use crate::config::Routes;
+
+/// Marker stored in the rule's description so we can tell which routes it allows.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn scope_tag(internet: bool) -> &'static str {
-    if internet {
-        "rph-scope:any"
-    } else {
-        "rph-scope:home"
-    }
+fn scope_tag(routes: Routes) -> String {
+    format!("rph-routes:{}", routes.code())
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{scope_tag, RULE_NAME};
+    use super::{scope_tag, Routes, RULE_NAME};
     use std::process::{Command, Stdio};
 
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
@@ -46,7 +44,7 @@ mod imp {
     }
 
     /// True if our rule exists, is enabled, and points at this exe and port.
-    pub fn rule_ok(port: u16, internet: bool) -> bool {
+    pub fn rule_ok(port: u16, routes: Routes) -> bool {
         let Ok(exe) = exe_path() else { return false };
         let script = format!(
             "$r = Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }}; \
@@ -56,16 +54,16 @@ mod imp {
              if ($app -ieq {exe} -and \"$port\" -eq '{port}') {{ exit 0 }} else {{ exit 1 }}",
             name = ps_quote(RULE_NAME),
             exe = ps_quote(&exe),
-            tag = scope_tag(internet),
+            tag = scope_tag(routes),
         );
         matches!(powershell(&script), Ok(o) if o.status.success())
     }
 
     /// Runs elevated: replaces any rule on our port with the scoped one.
-    pub fn install(port: u16, internet: bool) -> Result<(), String> {
+    pub fn install(port: u16, routes: Routes) -> Result<(), String> {
         let exe = exe_path()?;
-        // Home network + Tailscale only, unless the router forwards the port from the internet.
-        let remote = if internet { "Any" } else { "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48" };
+        // Only the address ranges of the routes the user allowed.
+        let remote = routes.firewall_remote();
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
              Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
@@ -74,7 +72,7 @@ mod imp {
                -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null",
             name = ps_quote(RULE_NAME),
             exe = ps_quote(&exe),
-            tag = scope_tag(internet),
+            tag = scope_tag(routes),
         );
         let out = powershell(&script).map_err(|e| format!("could not run PowerShell: {e}"))?;
         if out.status.success() {
@@ -85,12 +83,12 @@ mod imp {
     }
 
     /// Shows the Windows permission prompt and runs `install` in an elevated copy of the host.
-    pub fn request_install(port: u16, internet: bool) -> Result<(), String> {
+    pub fn request_install(port: u16, routes: Routes) -> Result<(), String> {
         let exe = exe_path()?;
         let script = format!(
             "try {{ $p = Start-Process -FilePath {exe} -ArgumentList '--setup-firewall','--port','{port}','--firewall-scope','{scope}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 5 }}",
             exe = ps_quote(&exe),
-            scope = if internet { "any" } else { "home" },
+            scope = routes.code(),
         );
         let out = powershell(&script).map_err(|e| format!("could not run PowerShell: {e}"))?;
         match out.status.code() {
@@ -116,13 +114,14 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn rule_ok(_port: u16, _internet: bool) -> bool {
+    use super::Routes;
+    pub fn rule_ok(_port: u16, _routes: Routes) -> bool {
         true
     }
-    pub fn install(_port: u16, _internet: bool) -> Result<(), String> {
+    pub fn install(_port: u16, _routes: Routes) -> Result<(), String> {
         Err("firewall setup is only needed on Windows".into())
     }
-    pub fn request_install(_port: u16, _internet: bool) -> Result<(), String> {
+    pub fn request_install(_port: u16, _routes: Routes) -> Result<(), String> {
         Ok(())
     }
     pub fn public_networks() -> Vec<String> {
@@ -133,15 +132,13 @@ mod imp {
 pub use imp::install;
 
 /// Called on normal startup. Never fatal: reports what to do through `log` if something is off.
-pub fn ensure(port: u16, internet: bool, log: &dyn Fn(String)) {
-    if !imp::rule_ok(port, internet) {
+pub fn ensure(port: u16, routes: Routes, log: &dyn Fn(String)) {
+    if !imp::rule_ok(port, routes) {
         log("updating the firewall rule: click Yes on the Windows prompt".into());
-        match imp::request_install(port, internet) {
-            Ok(()) if imp::rule_ok(port, internet) => log(if internet {
-                "firewall rule set (this program only, Private networks; open to the internet through the router port)".into()
-            } else {
-                "firewall rule set (this program only, Private networks, home network and Tailscale only)".into()
-            }),
+        match imp::request_install(port, routes) {
+            Ok(()) if imp::rule_ok(port, routes) => {
+                log(format!("firewall rule set: this program only, Private networks, allowing {routes}"))
+            }
             Ok(()) => log("warning: firewall rule could not be confirmed; if the phone cannot connect, restart Remote Play".into()),
             Err(e) => log(format!("warning: firewall rule not added ({e}); the phone may not be able to connect. Restart Remote Play to try again")),
         }

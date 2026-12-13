@@ -15,7 +15,7 @@ use crate::adapt::Adapter;
 use crate::reach::{self, Guard, RouterPort, RouterState};
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
-use crate::config::{CapturePath, Config};
+use crate::config::{CapturePath, Config, Routes};
 use crate::encoder::Encoder;
 use crate::flv::EncodedFrame;
 use crate::identity::{self, HostIdentity, PairedDevices};
@@ -133,6 +133,7 @@ struct State<'a> {
     /// (on hybrid-graphics laptops the direct path always fails).
     known_path: Option<CapturePath>,
     port: u16,
+    routes: Routes,
     router: Option<RouterPort>,
     tailscale: Option<String>,
     guard: Guard,
@@ -141,7 +142,7 @@ struct State<'a> {
 impl State<'_> {
     /// Re-checks Tailscale (it may have been started or stopped) and reports changes.
     fn refresh_reach(&mut self) {
-        let ts = reach::tailscale_ip().map(|ip| format!("{ip}:{}", self.port));
+        let ts = if self.routes.tailscale { reach::tailscale_ip().map(|ip| format!("{ip}:{}", self.port)) } else { None };
         if ts != self.tailscale {
             self.tailscale = ts;
             self.report_reach();
@@ -162,7 +163,14 @@ impl State<'_> {
         match PairingWindow::open() {
             Ok(w) => {
                 let internet = self.internet();
-                let link = w.link(&self.address, &self.fingerprint, &host_name(), self.tailscale.as_deref(), internet.as_deref());
+                let lan = self.routes.lan.then(|| self.address.clone());
+                // The QR's main address is the first allowed route that exists.
+                let Some(main) = lan.clone().or_else(|| self.tailscale.clone()).or_else(|| internet.clone()) else {
+                    (self.log)("can't pair: none of the allowed routes is available (turn on home Wi-Fi in settings, or start Tailscale)".into());
+                    return;
+                };
+                let ts = if main == self.tailscale.clone().unwrap_or_default() { None } else { self.tailscale.as_deref() };
+                let link = w.link(&main, &self.fingerprint, &host_name(), ts, internet.as_deref());
                 self.window = Some(w);
                 (self.sink)(Event::PairingOpen { link, expires_in: pairing::WINDOW });
             }
@@ -208,7 +216,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
     let id = HostIdentity::load_or_create(&dir).map_err(|e| format!("host identity in {}: {e}", dir.display()))?;
     let tls_cfg = tls::server_config(&id)?;
     if !cfg.no_firewall {
-        firewall::ensure(cfg.port, cfg.router_port, &*log);
+        firewall::ensure(cfg.port, cfg.routes, &*log);
     }
 
     let listener = TcpListener::bind(("0.0.0.0", cfg.port))
@@ -222,7 +230,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
             format!("0.0.0.0:{}", cfg.port)
         }
     };
-    let router = match (cfg.router_port, local_ip) {
+    let router = match (cfg.routes.internet, local_ip) {
         (true, Some(std::net::IpAddr::V4(v4))) => {
             let s = Arc::clone(sink);
             let port = cfg.port;
@@ -242,15 +250,19 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         window: None,
         known_path: None,
         port: cfg.port,
+        routes: cfg.routes,
         router,
         tailscale: None,
         guard: Guard::new(),
     };
     sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
-    st.tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{}", cfg.port));
-    match &st.tailscale {
-        Some(t) => log(format!("Tailscale found: phones on your tailnet can connect at {t}")),
-        None => log("Tailscale is not running on this PC; install it to connect from anywhere without opening router ports".into()),
+    log(format!("phones may connect via: {}", cfg.routes));
+    if cfg.routes.tailscale {
+        st.tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{}", cfg.port));
+        match &st.tailscale {
+            Some(t) => log(format!("Tailscale found: phones on your tailnet can connect at {t}")),
+            None => log("Tailscale is not running on this PC; install it to connect from anywhere without opening router ports".into()),
+        }
     }
     st.report_reach();
     log(format!(
@@ -296,6 +308,11 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
                 drop(stream); // too many failed attempts from this internet address
                 continue;
             }
+            if let Some(route) = route_refused(a.ip(), cfg.routes) {
+                log(format!("refused connection from {peer}: {route} connections are turned off in settings"));
+                drop(stream);
+                continue;
+            }
         }
         // Re-read every time: the PC app may have removed a phone.
         let mut devices = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
@@ -303,7 +320,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
             Ok((mut ch, name)) => {
                 st.refresh_reach();
                 let internet = st.internet();
-                let info = protocol::host_info(&st.address, st.tailscale.as_deref(), internet.as_deref());
+                let info = protocol::host_info(&st.address, st.tailscale.as_deref(), internet.as_deref(), &cfg.routes.code());
                 if ch.send(&protocol::encode_message(protocol::TYPE_HOST_INFO, 0, &info)).is_err() {
                     continue;
                 }
@@ -666,6 +683,20 @@ fn now_us(epoch: Instant) -> u64 {
     epoch.elapsed().as_micros() as u64
 }
 
+/// Which disallowed route `ip` came through, if any.
+fn route_refused(ip: std::net::IpAddr, routes: Routes) -> Option<&'static str> {
+    if ip.is_loopback() {
+        return None;
+    }
+    if reach::is_tailscale(ip) {
+        return (!routes.tailscale).then_some("Tailscale");
+    }
+    if reach::is_private(ip) {
+        return (!routes.lan).then_some("home Wi-Fi");
+    }
+    (!routes.internet).then_some("internet")
+}
+
 fn on_off(b: bool) -> &'static str {
     if b {
         "on"
@@ -710,5 +741,21 @@ impl Stats {
         let r = (self.frames as f64 / secs, self.bytes as f64 * 8.0 / secs / 1e6);
         *self = Stats::new();
         Some(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_are_enforced_by_source_address() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let only_ts = Routes { lan: false, tailscale: true, internet: false };
+        assert_eq!(route_refused(ip("192.168.1.3"), only_ts), Some("home Wi-Fi"));
+        assert_eq!(route_refused(ip("100.97.1.2"), only_ts), None);
+        assert_eq!(route_refused(ip("49.36.1.1"), only_ts), Some("internet"));
+        assert_eq!(route_refused(ip("127.0.0.1"), only_ts), None);
+        assert_eq!(route_refused(ip("49.36.1.1"), Routes::default()), None);
     }
 }

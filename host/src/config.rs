@@ -26,6 +26,80 @@ impl fmt::Display for CapturePath {
     }
 }
 
+/// Which ways a phone may connect. The firewall rule and the host both enforce it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Routes {
+    /// Same home network (Wi-Fi/LAN).
+    pub lan: bool,
+    /// Through Tailscale (100.64.0.0/10).
+    pub tailscale: bool,
+    /// From the internet through a router port (UPnP).
+    pub internet: bool,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Routes { lan: true, tailscale: true, internet: true }
+    }
+}
+
+impl Routes {
+    /// Short code: letters l, t, i for the enabled routes (e.g. "lt").
+    pub fn code(&self) -> String {
+        let mut s = String::new();
+        if self.lan {
+            s.push('l');
+        }
+        if self.tailscale {
+            s.push('t');
+        }
+        if self.internet {
+            s.push('i');
+        }
+        s
+    }
+
+    pub fn from_code(code: &str) -> Routes {
+        Routes { lan: code.contains('l'), tailscale: code.contains('t'), internet: code.contains('i') }
+    }
+
+    pub fn any(&self) -> bool {
+        self.lan || self.tailscale || self.internet
+    }
+
+    /// Windows Firewall RemoteAddress list for these routes.
+    pub fn firewall_remote(&self) -> String {
+        if self.internet {
+            return "Any".into();
+        }
+        let mut parts = Vec::new();
+        if self.lan {
+            parts.push("LocalSubnet");
+        }
+        if self.tailscale {
+            parts.push("100.64.0.0/10");
+            parts.push("fd7a:115c:a1e0::/48");
+        }
+        parts.join(",")
+    }
+}
+
+impl fmt::Display for Routes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names = Vec::new();
+        if self.lan {
+            names.push("home Wi-Fi");
+        }
+        if self.tailscale {
+            names.push("Tailscale");
+        }
+        if self.internet {
+            names.push("internet");
+        }
+        f.write_str(&names.join(", "))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
@@ -48,10 +122,8 @@ pub struct Config {
     pub no_input: bool,
     /// Don't sync the clipboard.
     pub no_clipboard: bool,
-    /// Ask the router (UPnP) to forward the port so the phone can connect over the internet.
-    pub router_port: bool,
-    /// Internal: firewall scope for --setup-firewall (true = any address).
-    pub firewall_internet: bool,
+    /// Allowed connection routes. `routes.internet` also opens the router port (UPnP).
+    pub routes: Routes,
 }
 
 impl Default for Config {
@@ -70,8 +142,7 @@ impl Default for Config {
             no_audio: false,
             no_input: false,
             no_clipboard: false,
-            router_port: true,
-            firewall_internet: false,
+            routes: Routes::default(),
         }
     }
 }
@@ -95,7 +166,9 @@ OPTIONS:
     --no-audio          Don't send PC sound
     --no-input          View only: ignore mouse and keyboard from the phone
     --no-clipboard      Don't sync the clipboard
-    --no-router-port    Don't open a port on the router (Tailscale and home Wi-Fi still work)
+    --no-lan            Refuse phones on the home network
+    --no-tailscale      Refuse phones connecting through Tailscale
+    --no-internet       Don't open a router port; refuse phones from the internet
     -h, --help          Show this help
 ";
 
@@ -111,7 +184,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--no-audio" => { cfg.no_audio = true; continue; }
             "--no-input" => { cfg.no_input = true; continue; }
             "--no-clipboard" => { cfg.no_clipboard = true; continue; }
-            "--no-router-port" => { cfg.router_port = false; continue; }
+            "--no-lan" => { cfg.routes.lan = false; continue; }
+            "--no-tailscale" => { cfg.routes.tailscale = false; continue; }
+            "--no-internet" | "--no-router-port" => { cfg.routes.internet = false; continue; }
             _ => {}
         }
         let value = args
@@ -120,7 +195,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
         match flag.as_str() {
             "--port" => cfg.port = parse_num(&flag, &value, 1, 65535)? as u16,
             "--ffmpeg" => cfg.ffmpeg = value,
-            "--firewall-scope" => cfg.firewall_internet = value == "any",
+            "--firewall-scope" => cfg.routes = Routes::from_code(&value),
             "--bitrate" => cfg.bitrate_mbps = parse_num(&flag, &value, 1, 200)?,
             "--fps" => cfg.fps = parse_num(&flag, &value, 1, 240)?,
             "--display" => cfg.display = parse_num(&flag, &value, 0, 15)?,
@@ -134,6 +209,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             }
             other => return Err(format!("unknown option '{other}'")),
         }
+    }
+    if !cfg.routes.any() {
+        return Err("at least one connection route (home Wi-Fi, Tailscale or internet) must be on".into());
     }
     Ok(cfg)
 }
@@ -180,6 +258,18 @@ mod tests {
         assert!(c.pair && c.no_firewall && !c.unpair_all);
         assert!(c.no_audio && c.no_input && c.no_clipboard);
         assert_eq!(c.port, 5000);
+    }
+
+    #[test]
+    fn routes() {
+        let c = parse(&["--no-internet"]).unwrap();
+        assert_eq!(c.routes, Routes { lan: true, tailscale: true, internet: false });
+        assert_eq!(c.routes.code(), "lt");
+        assert_eq!(c.routes.firewall_remote(), "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48");
+        assert_eq!(Routes::from_code("t").firewall_remote(), "100.64.0.0/10,fd7a:115c:a1e0::/48");
+        assert_eq!(Routes::default().firewall_remote(), "Any");
+        assert_eq!(parse(&["--firewall-scope", "l"]).unwrap().routes, Routes::from_code("l"));
+        assert!(parse(&["--no-lan", "--no-tailscale", "--no-internet"]).is_err());
     }
 
     #[test]

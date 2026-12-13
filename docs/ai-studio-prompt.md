@@ -82,7 +82,7 @@ CONNECTION (TLS 1.3 with a pinned certificate)
 
 0. ROUTES. Try the saved addresses in this order and use the first that completes steps 1 to 6:
    home Wi-Fi (lanAddress, connect timeout 1.5 s), then Tailscale (tailscaleAddress, 4 s), then internet
-   (internetAddress, 5 s). Skip empty ones. While trying, show "Connecting via home Wi-Fi…", "…via
+   (internetAddress, 5 s). Skip empty ones and ones not in allowedRoutes (see message type 5). While trying, show "Connecting via home Wi-Fi…", "…via
    Tailscale…", "…via internet…". Remember the route that worked and show it in the stats overlay.
    A pinned-certificate mismatch or a status 1–4 answer stops the search at once (show that error).
    If every route fails, show: "Couldn't reach <hostName>. At home: use the same Wi-Fi as the PC. Away
@@ -128,8 +128,11 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
   usually 48000 Hz, 2 channels). See SOUND.
 - type 4 = clipboard text copied on the PC, UTF-8.
 - type 5 = the PC's current addresses, sent once right after the OK reply: UTF-8 lines "key=value" separated
-  by "\n", keys lan, ts and wan (ts and wan only when available). Save lan as lanAddress, ts as
-  tailscaleAddress and wan as internetAddress; when ts or wan is missing, keep the saved value. This keeps
+  by "\n", keys lan, routes, ts and wan (ts and wan only when available). Save lan as lanAddress, ts as
+  tailscaleAddress and wan as internetAddress; when ts or wan is missing, keep the saved value.
+  routes lists the routes the PC allows as letters: l = home Wi-Fi, t = Tailscale, i = internet (e.g. "lt").
+  Save it as allowedRoutes and, from then on, skip routes whose letter is missing (if it was never received,
+  try all). Show the allowed routes on the paired home screen. This keeps
   the routes up to date without pairing again (for example when the home internet address changes).
   The PC also starts at a lower quality when the phone connects over Tailscale or the internet; nothing
   to do on the phone for that.

@@ -65,8 +65,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--setup-firewall") {
         let port = args.get(i + 2).and_then(|p| p.parse().ok()).unwrap_or(47900);
-        let internet = args.iter().any(|a| a == "any");
-        std::process::exit(match firewall::install(port, internet) {
+        let routes = args
+            .iter()
+            .position(|a| a == "--firewall-scope")
+            .and_then(|j| args.get(j + 1))
+            .map(|c| rph_host::config::Routes::from_code(c))
+            .unwrap_or_default();
+        std::process::exit(match firewall::install(port, routes) {
             Ok(()) => 0,
             Err(_) => 1,
         });

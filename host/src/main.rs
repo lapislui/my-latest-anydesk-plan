@@ -17,7 +17,7 @@ fn main() {
 
     if cfg.setup_firewall {
         // Elevated copy started by firewall::ensure.
-        match firewall::install(cfg.port, cfg.firewall_internet) {
+        match firewall::install(cfg.port, cfg.routes) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("firewall setup failed: {e}");
