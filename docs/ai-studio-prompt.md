@@ -1,8 +1,8 @@
-Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through Tailscale (a separate VPN app the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency, plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, and shares the clipboard both ways.
+Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through Tailscale (a separate VPN app the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency (H.264 or H.265), plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, shares the clipboard both ways, turns the phone into an Xbox-style game controller (on-screen or a Bluetooth controller paired to the phone), shows the PC's installed games and starts them, sends files both ways, and switches between the PC's monitors.
 
-Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 26, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET only (the QR scanner below needs no camera permission).
+Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET and VIBRATE only (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
 
-The PC side already exists and is fixed (protocol version 3, "RPH3"). The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
+The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4). The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
 
 ==================================================
 SCREENS
@@ -30,6 +30,9 @@ SCREENS
      - Play PC sound: on by default.
      - Share clipboard: on by default.
      - Show stats: off by default.
+     - Show gamepad when a stream starts: off by default.
+     - Gamepad opacity: slider 20% to 100%, default 60%.
+     - Vibrate on gamepad buttons: on by default.
 
 3. Stream screen:
    - Landscape (sensorLandscape), full-screen immersive (hide status and navigation bars), keep the screen on.
@@ -38,8 +41,12 @@ SCREENS
      VideoView or WebView.
    - Center the video and letterbox it to its aspect ratio (16:9 video on a 20:9 screen must not stretch).
    - A small round semi-transparent button in the top-right corner opens a toolbar overlay (a row of icon
-     buttons with text labels) with: Keyboard, Mode (shows "Trackpad" or "Direct touch", tap to switch),
-     Sound on/off, Send clipboard to PC, Stats on/off, Disconnect. The toolbar hides after 4 seconds without use.
+     buttons with text labels, horizontally scrollable if it does not fit) with: Keyboard, Mode (shows
+     "Trackpad" or "Direct touch", tap to switch), Gamepad on/off, Games, Send file, Monitor (only when the PC
+     reports more than one monitor; shows "Monitor 1 of 2", tap for the next), Sound on/off, Send clipboard
+     to PC, Stats on/off, Disconnect. The toolbar hides after 4 seconds without use.
+   - While a file transfer runs, a small bar at the bottom-center shows "Sending <name> 45%" or
+     "Receiving <name> 45%" with a Cancel (×) button (see FILES).
    - Stats overlay in the top-left corner when enabled (see STATS).
    - Phone Back button: show a dialog "Disconnect from <hostName>?" with Disconnect and Cancel.
    - On any error show a clear message and a Back button. Never crash; catch every exception.
@@ -120,8 +127,9 @@ MESSAGES FROM THE PC (inside TLS)
 Repeated forever: u32 payloadLength, u8 type, u64 hostTimeUs, then payloadLength bytes (13-byte header).
 Reject payloadLength above 16 MB (close with an error). Skip the payload of any unknown type.
 
-- type 0 = video frame, type 1 = video keyframe. Payload = exactly one complete H.264 access unit in
-  Annex-B format (00 00 00 01 start codes). Keyframes start with SPS and PPS NAL units.
+- type 0 = video frame, type 1 = video keyframe. Payload = exactly one complete access unit in Annex-B
+  format (00 00 00 01 start codes), H.264 or H.265 as the last type 7 message said (H.264 if no type 7 came
+  yet). H.264 keyframes start with SPS and PPS; H.265 keyframes start with VPS, SPS and PPS.
 - type 2 = pong. Payload = the 8 bytes the phone sent in its ping. Round-trip time = now minus that value.
 - type 3 = raw PCM audio from older PC versions: skip it.
 - type 6 = audio. Payload = u32 sampleRate (big-endian), u8 channels, then one Opus packet (10 ms of sound;
@@ -136,6 +144,19 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
   the routes up to date without pairing again (for example when the home internet address changes).
   The PC also starts at a lower quality when the phone connects over Tailscale or the internet; nothing
   to do on the phone for that.
+- type 7 = stream info, sent right before the first video frame of every (re)started stream: UTF-8 lines
+  "key=value" separated by "\n": codec (h264 or hevc), display (index of the monitor being streamed, from 0),
+  displays (number of monitors), gamepad (ready, missing or off). If codec differs from the decoder's
+  current codec, release the decoder and create a new one for that codec from the next keyframe (see
+  DECODING). Keep display/displays for the Monitor button and gamepad for the GAMEPAD section.
+- type 8 = game library: UTF-8 JSON array of objects {"id","name","source","art","art2"}; source is "steam",
+  "epic" or "custom"; art and art2 are picture URLs or "" (see GAMES).
+- type 9 = a file from the PC starts: u32 fileId, u64 size, then the file name in UTF-8 (see FILES).
+- type 10 = file data: u32 fileId, then up to 60000 bytes.
+- type 11 = the file from the PC is complete: u32 fileId.
+- type 12 = result for a file the phone sent: u32 fileId, u8 ok (1 = saved, 0 = failed), then a UTF-8
+  message (the path where the PC saved it, or the reason it failed).
+- type 13 = notice: UTF-8 text to show as a short Toast (e.g. "Starting Dota 2").
 
 ==================================================
 MESSAGES TO THE PC (inside TLS)
@@ -153,6 +174,14 @@ Every message: u8 kind, u16 payloadLength, then the payload.
 | 6    | key            | u16 Windows virtual-key code, u8 pressed (1 down, 0 up)                 |
 | 7    | type text      | UTF-8 text, at most 4000 bytes per message (split longer text)          |
 | 8    | clipboard      | UTF-8 text for the PC clipboard, at most 60000 bytes (skip larger)      |
+| 9    | gamepad        | u8 pad (0..3), u16 buttons, u8 leftTrigger, u8 rightTrigger, i16 leftX, i16 leftY, i16 rightX, i16 rightY (13 bytes; Y positive = up) |
+| 10   | game library   | empty payload: asks the PC for its game list (answer: type 8)          |
+| 11   | start game     | UTF-8 game id from the list                                             |
+| 12   | file start     | u32 fileId, u64 size, UTF-8 file name                                   |
+| 13   | file data      | u32 fileId, then at most 60000 bytes                                    |
+| 14   | file end       | u32 fileId                                                              |
+| 15   | monitor        | u8 monitor index to stream (0 = first)                                  |
+| 16   | file cancel    | u32 fileId: stop a transfer in either direction                          |
 
 Example: a ping is 11 bytes: 01 00 08 then the 8-byte time. A left click is two messages: 04 00 02 01 01 and 04 00 02 01 00.
 
@@ -278,11 +307,16 @@ When "Share clipboard" is on:
 DECODING (the important part for latency)
 ==================================================
 
-- android.media.MediaCodec directly, MIME "video/avc", synchronous mode.
-- Pick a hardware decoder from MediaCodecList(REGULAR_CODECS) that supports video/avc and is not an encoder;
-  prefer isHardwareAccelerated (API 29+).
-- Ignore video until the first keyframe. From it extract SPS (NAL type 7) and PPS (NAL type 8) and set them as
-  "csd-0" and "csd-1" (each with a 00 00 00 01 start code) on a 1920x1080 MediaFormat.
+- android.media.MediaCodec directly, synchronous mode. MIME "video/avc" for codec h264, "video/hevc" for
+  codec hevc (from message type 7; h264 until a type 7 arrives).
+- Pick a hardware decoder from MediaCodecList(REGULAR_CODECS) that supports the MIME and is not an encoder;
+  prefer isHardwareAccelerated. If there is no decoder for video/hevc, show the error "This phone can't
+  play H.265. In the PC app set Video codec to H.264."
+- Ignore video until the first keyframe. From it extract the parameter sets and put them on a 1920x1080
+  MediaFormat, each NAL unit with a 00 00 00 01 start code in front:
+  - H.264: NAL type = firstByte & 0x1F. SPS (7) as "csd-0", PPS (8) as "csd-1".
+  - H.265: NAL type = (firstByte >> 1) & 0x3F. VPS (32), SPS (33) and PPS (34) concatenated in that order
+    as "csd-0" only.
 - Low-latency settings, tried in this order, falling back to the next if configure() throws:
   (a) MediaFormat.KEY_LOW_LATENCY = 1 (API 30+), plus integer key "vdec-lowlatency" = 1 (MediaTek's key),
       plus KEY_PRIORITY = 0;
@@ -302,11 +336,14 @@ DECODING (the important part for latency)
      changes quality on slow Wi-Fi; each restart begins with a keyframe that repeats SPS and PPS). Do not
      treat a pause in video as an error and never use a read timeout or watchdog during streaming: the
      connection is alive as long as the socket is open. Feed in-stream SPS/PPS to the decoder as normal data.
+     When a type 7 message changes the codec, the reader releases the decoder (stopping the render thread
+     first), creates the new one at the next keyframe, and restarts the render thread.
   2. Render: loop dequeueOutputBuffer with a 10 ms timeout and immediately call
      releaseOutputBuffer(index, true). Never hold, queue or schedule frames by timestamp.
   3. Writer: the single thread that sends to the PC (see MESSAGES TO THE PC).
   4. Ping: queues a ping each second and refreshes the stats.
   5. Audio player (see SOUND).
+  6. File sender, only while a phone-to-PC transfer runs (see FILES).
 - On INFO_OUTPUT_FORMAT_CHANGED read the video width and height (use crop-left/right/top/bottom when present)
   and resize the SurfaceView to keep the aspect ratio; update the video rectangle used for direct touch.
 - Start everything in surfaceCreated. In surfaceDestroyed close the socket, stop all threads, stop and release
@@ -321,6 +358,111 @@ STATS OVERLAY (refresh once per second, when enabled)
 - average and maximum decode time in ms (render time minus presentationTimeUs)
 - network round-trip time in ms, and the route in use (home Wi-Fi, Tailscale or internet)
 - audio: on/off, blocks waiting (in ms), dropped blocks
-- decoder name, which low-latency option (a, b or c) was accepted, and whether FEATURE_LowLatency is supported
+- decoder name, codec (H.264 or H.265), which low-latency option (a, b or c) was accepted, and whether
+  FEATURE_LowLatency is supported
+- gamepad: PC driver ready / missing / off, and how many controllers are active
+
+==================================================
+GAMEPAD
+==================================================
+
+The PC turns kind 9 messages into a virtual wired Xbox 360 controller per pad index (0 to 3), so every PC
+game with controller support works. Button bits (u16, same as Windows XInput):
+DPAD_UP 0x0001, DPAD_DOWN 0x0002, DPAD_LEFT 0x0004, DPAD_RIGHT 0x0008, START 0x0010, BACK 0x0020,
+LEFT_THUMB (L3) 0x0040, RIGHT_THUMB (R3) 0x0080, LEFT_SHOULDER (LB) 0x0100, RIGHT_SHOULDER (RB) 0x0200,
+GUIDE 0x0400, A 0x1000, B 0x2000, X 0x4000, Y 0x8000.
+Triggers 0..255. Sticks -32768..32767 with X positive = right and Y positive = UP (so invert Android's Y).
+
+- If the last type 7 said gamepad=missing, the Gamepad button shows a dialog instead: "To use the phone as
+  a controller, open Remote Play on the PC and click 'Download the controller driver' (one-time install,
+  then reconnect)." If gamepad=off: "The gamepad is turned off in the PC app's settings."
+- On-screen gamepad (toolbar "Gamepad" toggles it; also shown at stream start if the setting is on):
+  a Compose overlay on top of RemoteInputView, drawn with the opacity setting, in landscape:
+  - Left stick bottom-left (circle 140 dp, knob 60 dp): the knob follows the finger inside the circle;
+    leftX/leftY = offset / radius * 32767 (clamped, Y inverted). Releasing snaps back to 0,0. Double-tap the
+    stick = L3 (press 100 ms).
+  - D-pad directly above the left stick: four 48 dp
+    buttons (up, down, left, right); sliding a finger between them changes the pressed direction.
+  - A, B, X, Y diamond bottom-right (56 dp round buttons, A bottom, B right, X left, Y top, colors:
+    A green, B red, X blue, Y yellow).
+  - Right stick left of the A/B/X/Y diamond (circle 120 dp), same math as the left stick; double-tap = R3.
+  - LB and RB as wide buttons along the top-left and top-right edges, LT and RT just below them
+    (pressed = 255, released = 0).
+  - Back and Start as small buttons at the top-center, Guide (a home symbol) between them.
+  - Multi-touch: every control tracks its own pointer id, so a stick and buttons can be held at once.
+  - Touches that do not start on a control pass through to RemoteInputView (mouse still works).
+  - Send pad 0's full state as kind 9 whenever anything changes, but at most once every 8 ms (coalesce: the
+    latest state wins; always send the final state after the last change). Vibrate 15 ms on button press when
+    the vibrate setting is on.
+  - While the gamepad overlay is visible, the trackpad's single taps still click; that is intended.
+- Physical controller connected to the phone by Bluetooth or USB: while streaming, handle KeyEvents and
+  MotionEvents whose source includes SOURCE_GAMEPAD or SOURCE_JOYSTICK BEFORE the keyboard handling
+  (in dispatchKeyEvent and dispatchGenericMotionEvent), consume them, and never send them as keyboard keys.
+  Give each controller a pad index by InputDevice id, in the order they first send input, starting at 1 if
+  the on-screen gamepad is visible (else 0), maximum 3.
+  - Keys: BUTTON_A → A, BUTTON_B → B, BUTTON_X → X, BUTTON_Y → Y, BUTTON_L1 → LB, BUTTON_R1 → RB,
+    BUTTON_THUMBL → L3, BUTTON_THUMBR → R3, BUTTON_START → START, BUTTON_SELECT → BACK, BUTTON_MODE → GUIDE,
+    DPAD_UP/DOWN/LEFT/RIGHT → D-pad bits, BUTTON_L2 / BUTTON_R2 → trigger 255 / 0.
+  - Axes: AXIS_X, AXIS_Y → left stick; AXIS_Z, AXIS_RZ → right stick; AXIS_LTRIGGER (or AXIS_BRAKE) and
+    AXIS_RTRIGGER (or AXIS_GAS) → triggers (value * 255); AXIS_HAT_X / AXIS_HAT_Y (-1, 0, 1) → D-pad bits.
+    Apply each device's InputDevice.getMotionRange(axis).flat as a dead zone.
+  - Same kind 9 message and 8 ms coalescing per pad. When a controller disconnects
+    (InputManager.InputDeviceListener.onInputDeviceRemoved), send its pad with everything at 0.
+- When the stream screen closes or the connection drops, send every active pad with everything at 0 first
+  (if the connection is still open).
+
+==================================================
+GAMES
+==================================================
+
+- Toolbar "Games" sends kind 10 and opens a full-screen Compose overlay over the stream with a dark
+  translucent background, a title "Games on <hostName>", a close (×) button and a search field.
+  Show "Loading…" until type 8 arrives (show "Couldn't load the games" after 10 s without it).
+- Show the games as a grid of cards (adaptive columns, minimum 120 dp wide, 2:3 portrait cards). Each card:
+  the cover from "art" loaded with Coil AsyncImage; if it fails or is "", try "art2" (a wide picture, shown
+  cropped to fill); if that fails too, a colored tile with the game's initials. The name under it (2 lines
+  max) and a small source label (Steam, Epic, Added on PC).
+- Search filters by name as you type (case-insensitive).
+- Tapping a card sends kind 11 with the game's id, closes the overlay, and shows "Starting <name>…". The PC
+  answers with a type 13 notice (shown as a Toast), e.g. "Starting Dota 2" or the reason it can't.
+- If the list is empty: "No games found. Install games with Steam or Epic, or add any game in the PC app
+  under Game library."
+
+==================================================
+FILES
+==================================================
+
+Phone → PC:
+- Toolbar "Send file" opens the system picker with ActivityResultContracts.OpenMultipleDocuments("*/*").
+- Send the chosen files one after another on a dedicated "file sender" thread. For each file: read its name
+  and size with OpenableColumns (DISPLAY_NAME, SIZE; if size is unknown, skip the file with a Toast
+  "Can't send <name>: unknown size"), pick the next fileId (start at 1, +1 per file), queue kind 12, then read
+  the file with ContentResolver.openInputStream in chunks of exactly 60000 bytes (the last one shorter) and
+  queue each as kind 13, then queue kind 14. To avoid filling memory, the sender waits (sleep 5 ms) while the
+  writer queue holds more than 16 messages.
+- Show progress in the transfer bar. Cancel (×) stops the sender and queues kind 16 with that fileId.
+- Type 12 answers: ok = 1 → Toast "Saved on the PC: <message>"; ok = 0 → Toast "PC couldn't save the file:
+  <message>".
+
+PC → phone:
+- Type 9 (start): create a MediaStore.Downloads entry with DISPLAY_NAME = the name, RELATIVE_PATH =
+  Environment.DIRECTORY_DOWNLOADS + "/Remote Play", IS_PENDING = 1; open its OutputStream and remember it
+  with the fileId, size and bytes received. Show progress in the transfer bar.
+- Type 10 (data): write the bytes to that stream (on the network reader thread is fine; it is a small
+  write). Ignore unknown fileIds.
+- Type 11 (end): close the stream, set IS_PENDING = 0, Toast "Saved to Downloads/Remote Play: <name>".
+- Cancel (×) during a receive: queue kind 16 with the fileId, close and delete the pending entry, and ignore
+  any further type 10 for that id.
+- If the connection drops mid-file, delete the pending entry (both directions start over after reconnect;
+  no resume).
+
+==================================================
+MONITORS
+==================================================
+
+- From type 7 keep display and displays. When displays > 1, the toolbar shows "Monitor <display+1> of
+  <displays>"; tapping it sends kind 15 with (display + 1) % displays. The PC restarts the stream on that
+  monitor (a short pause, then a new type 7 and a keyframe). Direct-touch positions automatically map to the
+  monitor being shown; nothing else to change on the phone.
 
 Deliver the complete project with every file. No placeholders, no TODOs, no features beyond this.

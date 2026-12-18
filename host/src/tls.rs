@@ -82,8 +82,14 @@ impl TlsChannel {
 
     /// Appends any decrypted bytes that have already arrived to `out`, without waiting.
     /// Returns `Ok(false)` if the phone closed the connection.
+    ///
+    /// Plaintext is taken out after every TLS read: rustls holds only a limited amount of
+    /// decrypted data, and a phone sending a file fills that quickly.
     pub fn poll_read(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        /// Stop after this much per call so the stream loop keeps sending video.
+        const MAX_PER_POLL: usize = 512 * 1024;
         self.sock.set_nonblocking(true)?;
+        let start = out.len();
         let mut open = true;
         let result = loop {
             match self.conn.read_tls(&mut self.sock) {
@@ -95,6 +101,17 @@ impl TlsChannel {
                     if let Err(e) = self.conn.process_new_packets() {
                         break Err(io::Error::new(io::ErrorKind::InvalidData, e));
                     }
+                    match self.take_plaintext(out) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            open = false;
+                            break Ok(());
+                        }
+                        Err(e) => break Err(e),
+                    }
+                    if out.len() - start >= MAX_PER_POLL {
+                        break Ok(());
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -103,21 +120,24 @@ impl TlsChannel {
         };
         self.sock.set_nonblocking(false)?;
         result?;
-
-        let mut chunk = [0u8; 4096];
-        loop {
-            match self.conn.reader().read(&mut chunk) {
-                Ok(0) => {
-                    open = false; // clean TLS close_notify
-                    break;
-                }
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
+        if !self.take_plaintext(out)? {
+            open = false;
         }
         self.flush()?; // e.g. key updates the phone asked for
         Ok(open)
+    }
+
+    /// Moves decrypted bytes into `out`. Returns false on a clean TLS close_notify.
+    fn take_plaintext(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        let mut chunk = [0u8; 16384];
+        loop {
+            match self.conn.reader().read(&mut chunk) {
+                Ok(0) => return Ok(false),
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn close(mut self) {
