@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rph_host::identity::{self, PairedDevices};
+use rph_host::{displays, files, gamepad, library};
 use rph_host::{firewall, Command, Engine, Event};
 use serde::Serialize;
 use settings::Settings;
@@ -22,6 +23,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::DialogExt;
 
 const LOG_LINES: usize = 300;
 const TRAY_ID: &str = "main";
@@ -50,6 +52,19 @@ struct Status {
     internet: Option<String>,
     /// One-line description of the router port state.
     router: Option<String>,
+    /// Game controller support: "ready", "missing" (driver not installed) or "off".
+    gamepad: Option<String>,
+    /// Path of the last file received from the phone.
+    received: Option<String>,
+    /// Number of monitors that can be streamed.
+    displays: usize,
+}
+
+#[derive(Serialize, Clone)]
+struct GameRow {
+    id: String,
+    name: String,
+    source: String,
 }
 
 struct Shared {
@@ -97,6 +112,7 @@ fn main() {
         // Must be first: a second launch just shows the running app.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
+        .plugin(tauri_plugin_dialog::init())
         .manage(shared)
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -109,6 +125,13 @@ fn main() {
             get_settings,
             save_settings,
             restart_engine,
+            send_file,
+            open_received,
+            install_gamepad_driver,
+            list_games,
+            add_game,
+            remove_game,
+            launch_game,
         ])
         .setup(move |app| {
             build_tray(app.handle())?;
@@ -199,7 +222,8 @@ fn start_engine(app: &AppHandle) {
             return;
         }
     };
-    update(app, |s| *s = Status { state: "starting".into(), ..Status::default() });
+    let count = displays::list().len().max(1);
+    update(app, |s| *s = Status { state: "starting".into(), displays: count, ..Status::default() });
     let handle = app.clone();
     let engine = Engine::start(cfg, move |event| on_event(&handle, event));
     *shared.engine.lock().unwrap() = Some(engine);
@@ -274,6 +298,8 @@ fn on_event(app: &AppHandle, event: Event) {
             s.fps = Some(fps);
             s.mbps = Some(mbps);
         }),
+        Event::Gamepad { status } => update(app, |s| s.gamepad = Some(status)),
+        Event::FileReceived { path } => update(app, |s| s.received = Some(path)),
         Event::Log(line) => log_line(app, line),
         Event::Stopped { error } => {
             if let Some(e) = &error {
@@ -397,4 +423,78 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
 fn restart_engine(app: AppHandle) {
     stop_engine(&app);
     start_engine(&app);
+}
+
+/// Asks for a file and sends it to the connected phone.
+#[tauri::command(async)]
+fn send_file(app: AppHandle) -> Result<(), String> {
+    if app.state::<Shared>().status.lock().unwrap().phone.is_none() {
+        return Err("Connect the phone first".into());
+    }
+    let Some(picked) = app.dialog().file().set_title("Send a file to the phone").blocking_pick_file() else {
+        return Ok(()); // cancelled
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    send(&app, Command::SendFile(path));
+    Ok(())
+}
+
+/// Opens the folder where files from the phone are saved.
+#[tauri::command]
+fn open_received() -> Result<(), String> {
+    let dir = files::inbox_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    open_external(&dir.to_string_lossy())
+}
+
+/// Opens the ViGEmBus download page in the browser.
+#[tauri::command]
+fn install_gamepad_driver() -> Result<(), String> {
+    open_external(gamepad::DRIVER_URL)
+}
+
+fn open_external(target: &str) -> Result<(), String> {
+    std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" })
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not open {target}: {e}"))
+}
+
+#[tauri::command(async)]
+fn list_games() -> Vec<GameRow> {
+    library::scan(&identity::data_dir())
+        .into_iter()
+        .map(|g| GameRow { id: g.id, name: g.name, source: g.source.to_string() })
+        .collect()
+}
+
+/// Asks for a program and adds it to the library.
+#[tauri::command(async)]
+fn add_game(app: AppHandle, name: String) -> Result<Vec<GameRow>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Pick the game's program (.exe)")
+        .add_filter("Programs", &["exe", "lnk", "bat", "url"])
+        .blocking_pick_file();
+    if let Some(p) = picked {
+        let path = p.into_path().map_err(|e| e.to_string())?;
+        library::add_custom(&identity::data_dir(), &name, &path.to_string_lossy())?;
+        log_line(&app, format!("added {} to the game library", path.display()));
+    }
+    Ok(list_games())
+}
+
+#[tauri::command(async)]
+fn remove_game(id: String) -> Result<Vec<GameRow>, String> {
+    library::remove_custom(&identity::data_dir(), &id)?;
+    Ok(list_games())
+}
+
+#[tauri::command(async)]
+fn launch_game(app: AppHandle, id: String) -> Result<(), String> {
+    let name = library::launch(&identity::data_dir(), &id)?;
+    log_line(&app, format!("starting {name}"));
+    Ok(())
 }

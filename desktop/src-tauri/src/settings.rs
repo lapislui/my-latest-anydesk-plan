@@ -29,6 +29,10 @@ pub struct Settings {
     /// Open a router port (UPnP) and allow phones from the internet.
     #[serde(alias = "router_port")]
     pub allow_internet: bool,
+    /// "h264" or "hevc".
+    pub codec: String,
+    /// Let the phone act as an Xbox controller (needs the ViGEmBus driver).
+    pub gamepad: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +52,8 @@ impl Default for Settings {
             allow_lan: true,
             allow_tailscale: true,
             allow_internet: true,
+            codec: c.codec.name().into(),
+            gamepad: true,
         }
     }
 }
@@ -82,6 +88,8 @@ impl Settings {
             self.display.to_string(),
             "--path".into(),
             self.capture_path.clone(),
+            "--codec".into(),
+            self.codec.clone(),
         ];
         if !self.ffmpeg.trim().is_empty() {
             args.push("--ffmpeg".into());
@@ -94,6 +102,7 @@ impl Settings {
             (!self.allow_lan, "--no-lan"),
             (!self.allow_tailscale, "--no-tailscale"),
             (!self.allow_internet, "--no-internet"),
+            (!self.gamepad, "--no-gamepad"),
         ] {
             if off {
                 args.push(flag.into());
@@ -128,6 +137,10 @@ mod tests {
         assert_eq!(c.ffmpeg, "C:\\ff\\ffmpeg.exe");
         assert!(Settings { fps: 0, ..Settings::default() }.to_config().is_err());
         assert!(Settings { capture_path: "fast".into(), ..Settings::default() }.to_config().is_err());
+        let h = Settings { codec: "hevc".into(), gamepad: false, ..Settings::default() }.to_config().unwrap();
+        assert_eq!(h.codec, rph_host::config::Codec::Hevc);
+        assert!(h.no_gamepad);
+        assert!(Settings { codec: "av1".into(), ..Settings::default() }.to_config().is_err());
     }
 
     #[test]

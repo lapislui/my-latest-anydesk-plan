@@ -29,6 +29,38 @@
     </section>
 
     <section class="card">
+      <h2>Game controller</h2>
+      <p class="sub" id="pad-text">Checking…</p>
+      <div class="row end" id="pad-actions" hidden>
+        <button id="pad-install">Download the controller driver</button>
+        <button id="pad-recheck" class="secondary">I installed it, check again</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2 class="grow">Files</h2>
+        <button id="send-file">Send a file to the phone</button>
+        <button id="open-received" class="secondary">Received files</button>
+      </div>
+      <p class="sub" id="files-text">Files from the phone are saved in Downloads\Remote Play.</p>
+    </section>
+
+    <section class="card">
+      <details id="games-box">
+        <summary><h2>Game library</h2></summary>
+        <p class="sub">Installed Steam and Epic games are found automatically. Add any other game by picking its program.</p>
+        <ul id="games"></ul>
+        <p class="sub" id="no-games" hidden>No games found yet.</p>
+        <div class="row end">
+          <input type="text" id="game-name" placeholder="Name (optional)" class="grow">
+          <button id="add-game">Add a game…</button>
+          <button id="rescan" class="secondary">Rescan</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
       <div class="row">
         <h2 class="grow">Pair a phone</h2>
         <button id="pair">Show QR code</button>
@@ -58,6 +90,7 @@
           <label class="check"><input type="checkbox" name="control"> Let the phone control mouse and keyboard</label>
           <label class="check"><input type="checkbox" name="sound"> Send PC sound to the phone</label>
           <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
+          <label class="check"><input type="checkbox" name="gamepad"> Let the phone act as an Xbox controller</label>
           <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
           <p class="sub">Phones may connect through (the Windows firewall opens only these):</p>
           <label class="check"><input type="checkbox" name="allow_lan"> Home Wi-Fi (same network as this PC)</label>
@@ -66,7 +99,13 @@
           <div class="grid">
             <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
             <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>
-            <label>Monitor (0 = first)<input type="number" name="display" min="0" max="15"></label>
+            <label>Monitor<select name="display" id="display-select"></select></label>
+            <label>Video codec
+              <select name="codec">
+                <option value="h264">H.264 (most compatible)</option>
+                <option value="hevc">H.265 (sharper on slow Wi-Fi / data)</option>
+              </select>
+            </label>
             <label>Port<input type="number" name="port" min="1" max="65535"></label>
             <label>Capture
               <select name="capture_path">

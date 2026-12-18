@@ -43,6 +43,33 @@ function renderStatus(s) {
     ? "Home Wi-Fi: turned off in settings."
     : "Home Wi-Fi: allowed.";
 
+  const pad = allow.gamepad === false ? "off" : s.gamepad;
+  $("pad-text").textContent = {
+    ready: "Ready. The phone's on-screen gamepad (or a Bluetooth controller on the phone) shows up in games as an Xbox 360 controller.",
+    missing: "One-time setup: install the free ViGEmBus driver so games can see the phone as an Xbox controller. Download, run the installer, then press check again.",
+    off: "Turned off in settings.",
+  }[pad] || "Checking…";
+  $("pad-actions").hidden = pad !== "missing";
+
+  $("send-file").disabled = s.state !== "streaming";
+  $("files-text").textContent = s.received
+    ? `Last file from the phone: ${s.received}`
+    : "Files from the phone are saved in Downloads\\Remote Play. Connect the phone to send it a file.";
+
+  const sel = $("display-select");
+  const count = Math.max(1, s.displays || 1);
+  if (sel.options.length !== count) {
+    const keep = currentSettings ? currentSettings.display : 0;
+    sel.innerHTML = "";
+    for (let i = 0; i < count; i++) {
+      const o = document.createElement("option");
+      o.value = i;
+      o.textContent = i === 0 ? "Monitor 1 (main)" : `Monitor ${i + 1}`;
+      sel.append(o);
+    }
+    sel.value = Math.min(keep, count - 1);
+  }
+
   $("error").hidden = !s.error;
   $("error").textContent = s.error || "";
 
@@ -107,6 +134,7 @@ async function loadSettings() {
     if (!el) continue;
     if (el.type === "checkbox") el.checked = v;
     else el.value = v;
+    if (k === "display" && el.value === "") el.value = "0";
   }
 }
 
@@ -128,6 +156,8 @@ $("settings").addEventListener("submit", async (e) => {
     allow_lan: f.elements.allow_lan.checked,
     allow_tailscale: f.elements.allow_tailscale.checked,
     allow_internet: f.elements.allow_internet.checked,
+    codec: f.elements.codec.value,
+    gamepad: f.elements.gamepad.checked,
   };
   $("settings-msg").textContent = "Saving…";
   try {
@@ -138,6 +168,49 @@ $("settings").addEventListener("submit", async (e) => {
     $("settings-msg").textContent = String(err);
   }
 });
+
+function renderGames(list) {
+  const ul = $("games");
+  ul.innerHTML = "";
+  list.forEach((g) => {
+    const li = document.createElement("li");
+    const span = document.createElement("span");
+    span.textContent = `${g.name}  ·  ${g.source === "custom" ? "added by you" : g.source === "steam" ? "Steam" : "Epic"}`;
+    const actions = document.createElement("span");
+    const play = document.createElement("button");
+    play.className = "secondary small";
+    play.textContent = "Start";
+    play.onclick = () => invoke("launch_game", { id: g.id }).catch((e) => alert(e));
+    actions.append(play);
+    if (g.source === "custom") {
+      const rm = document.createElement("button");
+      rm.className = "secondary small";
+      rm.textContent = "Remove";
+      rm.onclick = async () => renderGames(await invoke("remove_game", { id: g.id }));
+      actions.append(" ", rm);
+    }
+    li.append(span, actions);
+    ul.append(li);
+  });
+  $("no-games").hidden = list.length > 0;
+}
+
+$("games-box").addEventListener("toggle", async (e) => {
+  if (e.target.open) renderGames(await invoke("list_games"));
+});
+$("rescan").onclick = async () => renderGames(await invoke("list_games"));
+$("add-game").onclick = async () => {
+  try {
+    renderGames(await invoke("add_game", { name: $("game-name").value }));
+    $("game-name").value = "";
+  } catch (err) {
+    alert(err);
+  }
+};
+$("send-file").onclick = () => invoke("send_file").catch((e) => alert(e));
+$("open-received").onclick = () => invoke("open_received").catch((e) => alert(e));
+$("pad-install").onclick = () => invoke("install_gamepad_driver");
+$("pad-recheck").onclick = () => invoke("restart_engine");
 
 $("pair").onclick = () => invoke("open_pairing");
 $("cancel-pair").onclick = () => invoke("close_pairing");
