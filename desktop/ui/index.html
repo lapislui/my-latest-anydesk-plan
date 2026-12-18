@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote Play</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <section class="card" id="status-card">
+      <div class="row">
+        <span class="dot" id="dot"></span>
+        <div class="grow">
+          <div class="title" id="status-title">Starting…</div>
+          <div class="sub" id="status-sub"></div>
+        </div>
+        <button id="disconnect" class="secondary" hidden>Disconnect</button>
+        <button id="retry" hidden>Retry</button>
+      </div>
+      <div class="error" id="error" hidden></div>
+    </section>
+
+    <section class="card">
+      <h2>How phones can connect</h2>
+      <p class="sub" id="reach-lan"></p>
+      <p class="sub" id="reach-ts"></p>
+      <p class="sub" id="reach-router"></p>
+    </section>
+
+    <section class="card">
+      <h2>Game controller</h2>
+      <p class="sub" id="pad-text">Checking…</p>
+      <div class="row end" id="pad-actions" hidden>
+        <button id="pad-install">Download the controller driver</button>
+        <button id="pad-recheck" class="secondary">I installed it, check again</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2 class="grow">Files</h2>
+        <button id="send-file">Send a file to the phone</button>
+        <button id="open-received" class="secondary">Received files</button>
+      </div>
+      <p class="sub" id="files-text">Files from the phone are saved in Downloads\Remote Play.</p>
+    </section>
+
+    <section class="card">
+      <details id="games-box">
+        <summary><h2>Game library</h2></summary>
+        <p class="sub">Installed Steam and Epic games are found automatically. Add any other game by picking its program.</p>
+        <ul id="games"></ul>
+        <p class="sub" id="no-games" hidden>No games found yet.</p>
+        <div class="row end">
+          <input type="text" id="game-name" placeholder="Name (optional)" class="grow">
+          <button id="add-game">Add a game…</button>
+          <button id="rescan" class="secondary">Rescan</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2 class="grow">Pair a phone</h2>
+        <button id="pair">Show QR code</button>
+        <button id="cancel-pair" class="secondary" hidden>Cancel</button>
+      </div>
+      <div id="pairing" hidden>
+        <p class="sub">In the phone app tap <b>Pair with PC</b> and scan this code. It works once and expires in <span id="countdown">5:00</span>.</p>
+        <div id="qr"></div>
+        <details>
+          <summary>Can't scan? Use the link</summary>
+          <code id="link"></code>
+          <button id="copy-link" class="secondary small">Copy link</button>
+        </details>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Paired phones</h2>
+      <ul id="phones"></ul>
+      <p class="sub" id="no-phones" hidden>No phones yet. Use “Show QR code” above.</p>
+    </section>
+
+    <section class="card">
+      <details id="settings-box">
+        <summary><h2>Settings</h2></summary>
+        <form id="settings">
+          <label class="check"><input type="checkbox" name="control"> Let the phone control mouse and keyboard</label>
+          <label class="check"><input type="checkbox" name="sound"> Send PC sound to the phone</label>
+          <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
+          <label class="check"><input type="checkbox" name="gamepad"> Let the phone act as an Xbox controller</label>
+          <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
+          <p class="sub">Phones may connect through (the Windows firewall opens only these):</p>
+          <label class="check"><input type="checkbox" name="allow_lan"> Home Wi-Fi (same network as this PC)</label>
+          <label class="check"><input type="checkbox" name="allow_tailscale"> Tailscale (from anywhere, nothing opened to the internet)</label>
+          <label class="check"><input type="checkbox" name="allow_internet"> Internet through a router port (UPnP; widest)</label>
+          <div class="grid">
+            <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
+            <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>
+            <label>Monitor<select name="display" id="display-select"></select></label>
+            <label>Video codec
+              <select name="codec">
+                <option value="h264">H.264 (most compatible)</option>
+                <option value="hevc">H.265 (sharper on slow Wi-Fi / data)</option>
+              </select>
+            </label>
+            <label>Port<input type="number" name="port" min="1" max="65535"></label>
+            <label>Capture
+              <select name="capture_path">
+                <option value="auto">Automatic</option>
+                <option value="direct">Direct (fastest)</option>
+                <option value="copy">Copy (hybrid laptops)</option>
+              </select>
+            </label>
+            <label>ffmpeg.exe path<input type="text" name="ffmpeg" placeholder="installed copy"></label>
+          </div>
+          <div class="row end">
+            <span class="sub grow" id="settings-msg"></span>
+            <button type="submit">Save and restart</button>
+          </div>
+        </form>
+      </details>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary><h2>Activity log</h2></summary>
+        <pre id="log"></pre>
+      </details>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
