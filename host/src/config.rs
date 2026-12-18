@@ -26,6 +26,31 @@ impl fmt::Display for CapturePath {
     }
 }
 
+/// Video codec. H.265 needs about 30-40% less bitrate for the same picture, which helps on
+/// slow Wi-Fi and mobile data, but takes the phone's decoder a little longer per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Codec> {
+        match s {
+            "h264" => Some(Codec::H264),
+            "hevc" | "h265" => Some(Codec::Hevc),
+            _ => None,
+        }
+    }
+}
+
 /// Which ways a phone may connect. The firewall rule and the host both enforce it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Routes {
@@ -108,6 +133,9 @@ pub struct Config {
     pub fps: u32,
     pub display: u32,
     pub path: CapturePath,
+    pub codec: Codec,
+    /// Don't create virtual game controllers for the phone's gamepad.
+    pub no_gamepad: bool,
     /// Open a 5-minute pairing window and show the QR code.
     pub pair: bool,
     /// Forget every paired phone, then exit.
@@ -135,6 +163,8 @@ impl Default for Config {
             fps: 60,
             display: 0,
             path: CapturePath::Auto,
+            codec: Codec::H264,
+            no_gamepad: false,
             pair: false,
             unpair_all: false,
             setup_firewall: false,
@@ -160,12 +190,14 @@ OPTIONS:
     --fps <N>           Capture frame rate               [default: 60]
     --display <N>       Monitor index (0 = first)        [default: 0]
     --path <MODE>       auto | direct | copy             [default: auto]
+    --codec <C>         h264 | hevc                      [default: h264]
     --pair              Show a QR code to pair a phone (valid 5 minutes)
     --unpair-all        Forget all paired phones and exit
     --no-firewall       Don't check or add the Windows Firewall rule
     --no-audio          Don't send PC sound
     --no-input          View only: ignore mouse and keyboard from the phone
     --no-clipboard      Don't sync the clipboard
+    --no-gamepad        Don't create virtual Xbox controllers for the phone
     --no-lan            Refuse phones on the home network
     --no-tailscale      Refuse phones connecting through Tailscale
     --no-internet       Don't open a router port; refuse phones from the internet
@@ -184,6 +216,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--no-audio" => { cfg.no_audio = true; continue; }
             "--no-input" => { cfg.no_input = true; continue; }
             "--no-clipboard" => { cfg.no_clipboard = true; continue; }
+            "--no-gamepad" => { cfg.no_gamepad = true; continue; }
             "--no-lan" => { cfg.routes.lan = false; continue; }
             "--no-tailscale" => { cfg.routes.tailscale = false; continue; }
             "--no-internet" | "--no-router-port" => { cfg.routes.internet = false; continue; }
@@ -199,6 +232,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--bitrate" => cfg.bitrate_mbps = parse_num(&flag, &value, 1, 200)?,
             "--fps" => cfg.fps = parse_num(&flag, &value, 1, 240)?,
             "--display" => cfg.display = parse_num(&flag, &value, 0, 15)?,
+            "--codec" => cfg.codec = Codec::parse(&value).ok_or_else(|| format!("--codec must be h264 or hevc, got '{value}'"))?,
             "--path" => {
                 cfg.path = match value.as_str() {
                     "auto" => CapturePath::Auto,
@@ -250,6 +284,9 @@ mod tests {
         assert_eq!(c.display, 1);
         assert_eq!(c.path, CapturePath::Copy);
         assert_eq!(c.ffmpeg, "C:\\ff\\ffmpeg.exe");
+        assert_eq!(parse(&["--codec", "hevc"]).unwrap().codec, Codec::Hevc);
+        assert!(parse(&["--codec", "vp9"]).is_err());
+        assert!(parse(&["--no-gamepad"]).unwrap().no_gamepad);
     }
 
     #[test]

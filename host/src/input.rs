@@ -4,6 +4,7 @@
 //! then `send` hands them to Windows' SendInput. It remembers which keys and buttons are held
 //! down so a dropped connection can never leave a key stuck.
 
+use crate::displays::{self, Rect};
 use crate::protocol::InMsg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum Action {
     MoveBy(i32, i32),
     /// Absolute move, 0..=65535 across the primary screen.
     MoveTo(u16, u16),
+    /// Absolute move, 0..=65535 across the whole virtual desktop (all monitors).
+    MoveToDesk(i32, i32),
     /// 1 left, 2 right, 3 middle.
     Button(u8, bool),
     /// Vertical wheel, 120 per notch, positive = away from the user.
@@ -34,6 +37,8 @@ const MAX_TEXT_CHARS: usize = 4000;
 pub struct Injector {
     keys_down: Vec<u16>,
     buttons_down: Vec<u8>,
+    /// The streamed monitor and the whole desktop, when it isn't simply the primary monitor.
+    area: Option<(Rect, Rect)>,
 }
 
 impl Injector {
@@ -49,10 +54,21 @@ impl Injector {
         }
     }
 
+    /// Direct-touch positions map onto `monitor`; None means the primary monitor.
+    pub fn set_area(&mut self, monitor: Option<Rect>, desk: Rect) {
+        self.area = monitor.map(|m| (m, desk));
+    }
+
     pub fn plan(&mut self, msg: &InMsg) -> Vec<Action> {
         match *msg {
             InMsg::MouseMove { dx, dy } => vec![Action::MoveBy(dx as i32, dy as i32)],
-            InMsg::MousePos { x, y } => vec![Action::MoveTo(x, y)],
+            InMsg::MousePos { x, y } => match self.area {
+                Some((m, d)) => {
+                    let (nx, ny) = displays::to_virtual(m, d, x, y);
+                    vec![Action::MoveToDesk(nx, ny)]
+                }
+                None => vec![Action::MoveTo(x, y)],
+            },
             InMsg::MouseButton { button, pressed } => {
                 if !(1..=3).contains(&button) {
                     return vec![];
@@ -168,6 +184,9 @@ pub fn send(actions: &[Action]) {
         .map(|a| match *a {
             Action::MoveBy(dx, dy) => mouse(dx, dy, 0, MOUSEEVENTF_MOVE),
             Action::MoveTo(x, y) => mouse(x as i32, y as i32, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE),
+            Action::MoveToDesk(x, y) => {
+                mouse(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+            }
             Action::Button(b, down) => {
                 let flags = match (b, down) {
                     (1, true) => MOUSEEVENTF_LEFTDOWN,

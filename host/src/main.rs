@@ -62,6 +62,8 @@ fn print_event(e: Event) {
         }
         // The engine logs reachability changes as they happen.
         Event::Reach { .. } => {}
+        // Both are also logged.
+        Event::Gamepad { .. } | Event::FileReceived { .. } => {}
         Event::PairingClosed => println!("[host] pairing closed. To pair another phone, restart with --pair"),
         Event::Paired { name } => println!("[host] paired with {name}"),
         Event::Connected { name, peer } => println!("[host] {name} connected from {peer}"),

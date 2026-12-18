@@ -1,4 +1,5 @@
-//! Reads ffmpeg's FLV output and turns each video tag into one Annex-B H.264 frame.
+//! Reads ffmpeg's FLV output and turns each video tag into one Annex-B frame (H.264, or H.265
+//! in "enhanced FLV" form: ExHeader bit + FourCC 'hvc1', which ffmpeg 6.1+ writes for HEVC).
 //!
 //! Why FLV: every tag carries its exact size, so we know a frame is complete the moment its
 //! tag is read. Raw `.h264` output has no frame boundaries, so we would have to wait for the
@@ -11,6 +12,12 @@ const TAG_VIDEO: u8 = 9;
 const CODEC_AVC: u8 = 7;
 const AVC_SEQUENCE_HEADER: u8 = 0;
 const AVC_NALU: u8 = 1;
+/// Pre-2023 ffmpeg builds tagged HEVC with this non-standard codec id and AVC-style packets.
+const CODEC_HEVC_LEGACY: u8 = 12;
+// Enhanced FLV packet types.
+const EX_SEQUENCE_START: u8 = 0;
+const EX_CODED_FRAMES: u8 = 1;
+const EX_CODED_FRAMES_X: u8 = 3;
 
 /// One complete encoded frame, ready to hand to a decoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +29,7 @@ pub struct EncodedFrame {
 
 pub struct FlvReader<R: Read> {
     inner: R,
-    /// SPS and PPS in Annex-B form, taken from the AVC sequence header.
+    /// Parameter sets in Annex-B form (SPS + PPS, or VPS + SPS + PPS for HEVC).
     params: Vec<u8>,
     nal_len_size: usize,
 }
@@ -59,14 +66,37 @@ impl<R: Read> FlvReader<R> {
             if tag_type != TAG_VIDEO || body.len() < 5 {
                 continue; // script/metadata or audio tags
             }
+            if body[0] & 0x80 != 0 {
+                // Enhanced FLV: [ExHeader|frameType(3)|packetType(4)] [FourCC] [...]
+                let keyframe = (body[0] >> 4) & 0x07 == 1;
+                let packet = body[0] & 0x0f;
+                if &body[1..5] != b"hvc1" {
+                    let cc = String::from_utf8_lossy(&body[1..5]).into_owned();
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected FLV video codec '{cc}'")));
+                }
+                match packet {
+                    EX_SEQUENCE_START => self.read_hevc_record(&body[5..])?,
+                    EX_CODED_FRAMES | EX_CODED_FRAMES_X => {
+                        let skip_cts = if packet == EX_CODED_FRAMES { 3 } else { 0 };
+                        let data = body.get(5 + skip_cts..).unwrap_or(&[]);
+                        let frame = self.to_annex_b(data, keyframe)?;
+                        if !frame.data.is_empty() {
+                            return Ok(Some(frame));
+                        }
+                    }
+                    _ => {} // sequence end, metadata
+                }
+                continue;
+            }
             let codec = body[0] & 0x0f;
-            if codec != CODEC_AVC {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected FLV video codec id {codec}, expected H.264 (7)")));
+            if codec != CODEC_AVC && codec != CODEC_HEVC_LEGACY {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected FLV video codec id {codec}, expected H.264 (7) or H.265")));
             }
             let keyframe = (body[0] >> 4) == 1;
             let payload = &body[5..];
             match body[1] {
-                AVC_SEQUENCE_HEADER => self.read_sequence_header(payload)?,
+                AVC_SEQUENCE_HEADER if codec == CODEC_AVC => self.read_sequence_header(payload)?,
+                AVC_SEQUENCE_HEADER => self.read_hevc_record(payload)?,
                 AVC_NALU => {
                     let frame = self.to_annex_b(payload, keyframe)?;
                     if !frame.data.is_empty() {
@@ -76,6 +106,35 @@ impl<R: Read> FlvReader<R> {
                 _ => {} // end of sequence
             }
         }
+    }
+
+    /// Parses an HEVCDecoderConfigurationRecord into Annex-B VPS + SPS + PPS (+ SEI).
+    fn read_hevc_record(&mut self, rec: &[u8]) -> io::Result<()> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "truncated HEVC sequence header");
+        if rec.len() < 23 {
+            return Err(bad());
+        }
+        self.nal_len_size = ((rec[21] & 0x03) + 1) as usize;
+        let arrays = rec[22];
+        let mut pos = 23;
+        let mut params = Vec::new();
+        for _ in 0..arrays {
+            pos += 1; // array_completeness + NAL unit type
+            let n = rec.get(pos..pos + 2).ok_or_else(bad)?;
+            let count = u16::from_be_bytes([n[0], n[1]]);
+            pos += 2;
+            for _ in 0..count {
+                let l = rec.get(pos..pos + 2).ok_or_else(bad)?;
+                let len = u16::from_be_bytes([l[0], l[1]]) as usize;
+                pos += 2;
+                let nal = rec.get(pos..pos + len).ok_or_else(bad)?;
+                params.extend_from_slice(&START_CODE);
+                params.extend_from_slice(nal);
+                pos += len;
+            }
+        }
+        self.params = params;
+        Ok(())
     }
 
     /// Parses an AVCDecoderConfigurationRecord into Annex-B SPS + PPS.
@@ -196,6 +255,39 @@ mod tests {
         assert!(!p.keyframe);
         assert_eq!(p.data, vec![0, 0, 0, 1, 0x41, 9, 0, 0, 0, 1, 0x06]);
         assert!(r.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_enhanced_flv_hevc() {
+        let mut s = b"FLV\x01\x01\x00\x00\x00\x09".to_vec();
+        s.extend_from_slice(&[0, 0, 0, 0]);
+        // HEVCDecoderConfigurationRecord: 21 bytes of profile data, lengthSizeMinusOne = 3,
+        // then 2 arrays: VPS (type 32) with one 2-byte NAL, SPS (33) with one 1-byte NAL.
+        let mut rec = vec![1u8; 21];
+        rec.push(0xf3);
+        rec.push(2);
+        rec.extend([0x20, 0, 1, 0, 2, 0x40, 0x01]);
+        rec.extend([0x21, 0, 1, 0, 1, 0x42]);
+        let mut seq = vec![0x90];
+        seq.extend(b"hvc1");
+        seq.extend(&rec);
+        s.extend(tag(9, &seq));
+        let mut key = vec![0x93];
+        key.extend(b"hvc1");
+        key.extend([0, 0, 0, 2, 0x26, 0x01]);
+        s.extend(tag(9, &key));
+        let mut inter = vec![0xa1];
+        inter.extend(b"hvc1");
+        inter.extend([0, 0, 0]); // composition time
+        inter.extend([0, 0, 0, 1, 0x02]);
+        s.extend(tag(9, &inter));
+        let mut r = FlvReader::new(&s[..]).unwrap();
+        let k = r.next_frame().unwrap().unwrap();
+        assert!(k.keyframe);
+        assert_eq!(k.data, vec![0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0, 0, 0, 1, 0x26, 0x01]);
+        let p = r.next_frame().unwrap().unwrap();
+        assert!(!p.keyframe);
+        assert_eq!(p.data, vec![0, 0, 0, 1, 0x02]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread;
 
-use crate::config::{CapturePath, Config};
+use crate::config::{CapturePath, Codec, Config};
 use crate::flv::{EncodedFrame, FlvReader};
 use crate::Log;
 
@@ -120,18 +120,22 @@ pub fn ffmpeg_args(cfg: &Config, path: CapturePath) -> Vec<String> {
     // VBV of about one frame keeps every frame small, which is what keeps latency low.
     let vbv_kbits = (cfg.bitrate_mbps * 1000 / cfg.fps).max(1);
     let gop = (cfg.fps * 2).to_string(); // a keyframe every 2 s so a reconnect recovers fast
+    let (encoder, profile) = match cfg.codec {
+        Codec::H264 => ("h264_nvenc", "high"),
+        Codec::Hevc => ("hevc_nvenc", "main"),
+    };
 
     [
         "-hide_banner", "-loglevel", "warning",
         "-fflags", "nobuffer", "-flags", "low_delay",
         "-filter_complex", &filter,
-        "-c:v", "h264_nvenc",
+        "-c:v", encoder,
         "-preset", "p1", "-tune", "ull",
         "-zerolatency", "1", "-delay", "0",
         "-rc", "cbr", "-b:v", &bitrate, "-maxrate", &bitrate,
         "-bufsize", &format!("{vbv_kbits}k"),
         "-bf", "0", "-g", &gop,
-        "-profile:v", "high",
+        "-profile:v", profile,
         "-flush_packets", "1",
         "-f", "flv", "pipe:1",
     ]
@@ -158,6 +162,15 @@ mod tests {
         let args = ffmpeg_args(&Config::default(), CapturePath::Copy);
         let filter = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(filter.ends_with(",hwdownload,format=bgra,format=nv12"));
+    }
+
+    #[test]
+    fn hevc_uses_hevc_nvenc_main() {
+        let cfg = Config { codec: Codec::Hevc, ..Config::default() };
+        let args = ffmpeg_args(&cfg, CapturePath::Copy);
+        assert!(args.contains(&"hevc_nvenc".to_string()));
+        let i = args.iter().position(|a| a == "-profile:v").unwrap();
+        assert_eq!(args[i + 1], "main");
     }
 
     #[test]

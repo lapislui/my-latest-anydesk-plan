@@ -4,6 +4,7 @@
 
 use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -17,9 +18,13 @@ use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
 use crate::config::{CapturePath, Config, Routes};
 use crate::encoder::Encoder;
+use crate::displays;
+use crate::files::{Inbox, OutPiece, Outbox};
 use crate::flv::EncodedFrame;
+use crate::gamepad::{self, Gamepads, PadStatus};
 use crate::identity::{self, HostIdentity, PairedDevices};
 use crate::input::Injector;
+use crate::library;
 use crate::pairing::{self, PairingWindow};
 use crate::protocol::{self, InMsg};
 use crate::tls::{self, TlsChannel};
@@ -56,17 +61,23 @@ pub enum Event {
     Disconnected { name: String, error: Option<String> },
     /// Sent every 5 s while streaming.
     Stats { fps: f64, mbps: f64 },
+    /// Whether virtual game controllers work: "ready", "missing" (ViGEmBus driver) or "off".
+    Gamepad { status: String },
+    /// A file from the phone was saved at `path`.
+    FileReceived { path: String },
     Log(String),
     /// The engine thread has ended.
     Stopped { error: Option<String> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     OpenPairing,
     ClosePairing,
     /// End the current phone session (the listener keeps running).
     Disconnect,
+    /// Send this file to the connected phone.
+    SendFile(PathBuf),
     /// End everything; the engine thread exits.
     Stop,
 }
@@ -137,6 +148,7 @@ struct State<'a> {
     router: Option<RouterPort>,
     tailscale: Option<String>,
     guard: Guard,
+    pad: PadStatus,
 }
 
 impl State<'_> {
@@ -156,6 +168,18 @@ impl State<'_> {
     fn report_reach(&self) {
         let router = self.router.as_ref().map(|r| r.state()).unwrap_or(RouterState::Off).describe();
         (self.sink)(Event::Reach { tailscale: self.tailscale.clone(), internet: self.internet(), router });
+    }
+
+    /// Re-checks the controller driver (the user may have just installed it).
+    fn check_gamepad(&mut self, cfg: &Config) {
+        let now = if cfg.no_gamepad { PadStatus::Off } else { gamepad::probe() };
+        if now != self.pad {
+            self.pad = now;
+            if now == PadStatus::Missing {
+                (self.log)(format!("game controllers: ViGEmBus driver not found; install it from {} to use the phone as a gamepad", gamepad::DRIVER_URL));
+            }
+        }
+        (self.sink)(Event::Gamepad { status: now.name().into() });
     }
 
     fn open_pairing(&mut self) {
@@ -195,6 +219,9 @@ impl State<'_> {
         match cmd {
             Command::OpenPairing => self.open_pairing(),
             Command::ClosePairing => self.close_pairing(),
+            Command::SendFile(p) => {
+                (self.log)(format!("can't send {}: no phone is connected", p.display()));
+            }
             other => return Some(other),
         }
         None
@@ -254,6 +281,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         router,
         tailscale: None,
         guard: Guard::new(),
+        pad: PadStatus::Off,
     };
     sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
     log(format!("phones may connect via: {}", cfg.routes));
@@ -276,6 +304,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         on_off(!cfg.no_clipboard)
     ));
 
+    st.check_gamepad(cfg);
     let paired = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
     if cfg.pair || paired.is_empty() {
         st.open_pairing();
@@ -330,6 +359,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
                     Some(ip) if !reach::is_private(ip) => " over the internet",
                     _ => "",
                 };
+                st.check_gamepad(cfg);
                 sink(Event::Connected { name: name.clone(), peer: format!("{peer}{how}") });
                 let end = serve(ch, cfg, &mut st, cmds, remote);
                 let error = end.as_ref().err().cloned();
@@ -436,16 +466,24 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         live.bitrate_mbps = adapter.current().mbps;
         live.fps = adapter.current().fps;
     }
-    let cfg = &live.clone();
     let epoch = Instant::now();
     let log = Arc::clone(&st.log);
+    let mut monitors = displays::list();
+    if live.display as usize >= monitors.len().max(1) {
+        log(format!("display {} not found; streaming display 0", live.display));
+        live.display = 0;
+    }
     let started = match st.known_path {
-        Some(p) => start_encoder(cfg, Some(p), &log).or_else(|_| start_encoder(cfg, None, &log)),
-        None => start_encoder(cfg, None, &log),
+        Some(p) => start_encoder(&live, Some(p), &log).or_else(|_| start_encoder(&live, None, &log)),
+        None => start_encoder(&live, None, &log),
     };
     let (mut encoder, first, mut path) = started?;
     st.known_path = Some(path);
-    if let Err(e) = send_frame(&mut ch, &first, epoch) {
+    let pad_status = st.pad;
+    let info = |live: &Config, count: usize| {
+        protocol::stream_info(live.codec.name(), live.display, count.max(1) as u32, pad_status.name())
+    };
+    if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
         return Err(send_failed(e));
     }
 
@@ -459,12 +497,21 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     });
     // Dropped when this function returns, which releases any key or button still held.
     let mut injector = Injector::new();
+    injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
+    // Dropped when this function returns, which unplugs the virtual controllers.
+    let mut pads = Gamepads::new(Arc::clone(&log));
+    let data_dir = identity::data_dir();
+    // Dropped when this function returns, which removes half-received files.
+    let mut inbox = Inbox::new(crate::files::inbox_dir());
+    let mut outbox = Outbox::new();
 
-    let mut inbox = Vec::new();
+    let mut inbuf = Vec::new();
     let mut stats = Stats::new();
     stats.add(&first);
     let mut last_frame = Instant::now();
     let mut restarts = Restarts::new();
+    // Set when the encoder must restart with new settings (quality or monitor change).
+    let mut restart_with: Option<&'static str> = None;
 
     loop {
         match encoder.frames.recv_timeout(STREAM_TICK) {
@@ -491,11 +538,16 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 };
                 log(format!("{what}; restarting it"));
                 drop(encoder);
+                monitors = displays::list(); // a monitor may have been plugged in or out
+                if live.display as usize >= monitors.len().max(1) {
+                    live.display = 0;
+                }
+                injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
                 let (enc, first, p) = restart_encoder(&live, path, &log, &mut restarts)?;
                 encoder = enc;
                 path = p;
                 st.known_path = Some(p);
-                if let Err(e) = send_frame(&mut ch, &first, epoch) {
+                if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
                     return Err(send_failed(e));
                 }
                 last_frame = Instant::now();
@@ -513,6 +565,9 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 level.mbps,
                 level.fps
             ));
+            restart_with = Some("quality");
+        }
+        if let Some(why) = restart_with.take() {
             drop(encoder);
             let (enc, first, p) = match start_encoder(&live, Some(path), &log) {
                 Ok(r) => r,
@@ -520,7 +575,10 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
             };
             encoder = enc;
             path = p;
-            if let Err(e) = send_frame(&mut ch, &first, epoch) {
+            if why == "display" {
+                log(format!("now streaming display {}", live.display));
+            }
+            if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
                 return Err(send_failed(e));
             }
             last_frame = Instant::now();
@@ -544,8 +602,33 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 }
             }
         }
+        // One file piece per turn keeps video and sound flowing while a file goes out.
+        if let Some(piece) = outbox.next_piece() {
+            let msg = match piece {
+                Ok(OutPiece::Start { id, size, name }) => {
+                    log(format!("sending {name} to the phone ({})", human_size(size)));
+                    protocol::encode_message(protocol::TYPE_FILE_START, now_us(epoch), &protocol::file_start(id, size, &name))
+                }
+                Ok(OutPiece::Data { id, data }) => {
+                    protocol::encode_message(protocol::TYPE_FILE_DATA, now_us(epoch), &protocol::file_data(id, &data))
+                }
+                Ok(OutPiece::End { id }) => {
+                    log("file sent to the phone".into());
+                    protocol::encode_message(protocol::TYPE_FILE_END, now_us(epoch), &id.to_be_bytes())
+                }
+                Err(e) => {
+                    log(e);
+                    Vec::new()
+                }
+            };
+            if !msg.is_empty() {
+                if let Err(e) = ch.send(&msg) {
+                    return Err(send_failed(e));
+                }
+            }
+        }
 
-        match ch.poll_read(&mut inbox) {
+        match ch.poll_read(&mut inbuf) {
             Ok(true) => {}
             Ok(false) => return Ok(SessionEnd::PhoneLeft),
             // Phones often just drop the socket instead of a clean TLS goodbye.
@@ -554,16 +637,66 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
             }
             Err(e) => return Err(format!("connection error while reading from the phone: {e}")),
         }
-        for msg in protocol::drain_messages(&mut inbox) {
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        for msg in protocol::drain_messages(&mut inbuf) {
             match msg {
-                InMsg::Ping(t) => {
-                    if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_PONG, now_us(epoch), &t)) {
-                        return Err(send_failed(e));
-                    }
-                }
+                InMsg::Ping(t) => replies.push(protocol::encode_message(protocol::TYPE_PONG, now_us(epoch), &t)),
                 InMsg::Clipboard(text) => {
                     if let Some(c) = &clip {
                         c.set_from_phone(text);
+                    }
+                }
+                InMsg::Gamepad(p) => {
+                    if !cfg.no_gamepad && !cfg.no_input {
+                        pads.update(&p);
+                    }
+                }
+                InMsg::LibraryRequest => {
+                    let games = library::scan(&data_dir);
+                    log(format!("phone opened the game library ({} games)", games.len()));
+                    let json = library::to_json(&games);
+                    replies.push(protocol::encode_message(protocol::TYPE_LIBRARY, now_us(epoch), json.as_bytes()));
+                }
+                InMsg::Launch(id) => {
+                    let text = if cfg.no_input {
+                        "Starting games is off: the PC is in view-only mode".to_string()
+                    } else {
+                        match library::launch(&data_dir, &id) {
+                            Ok(name) => format!("Starting {name}"),
+                            Err(e) => e,
+                        }
+                    };
+                    log(format!("phone: {text}"));
+                    replies.push(protocol::encode_message(protocol::TYPE_NOTICE, now_us(epoch), text.as_bytes()));
+                }
+                InMsg::FileStart { id, size, name } => {
+                    log(format!("receiving {} from the phone ({})", crate::files::safe_name(&name), human_size(size)));
+                    if let Some(o) = inbox.start(id, size, &name) {
+                        replies.push(file_outcome(&o, &log, st.sink, epoch));
+                    }
+                }
+                InMsg::FileData { id, data } => {
+                    if let Some(o) = inbox.data(id, &data) {
+                        replies.push(file_outcome(&o, &log, st.sink, epoch));
+                    }
+                }
+                InMsg::FileEnd(id) => {
+                    if let Some(o) = inbox.end(id) {
+                        replies.push(file_outcome(&o, &log, st.sink, epoch));
+                    }
+                }
+                InMsg::FileCancel(id) => {
+                    if let Some(name) = outbox.cancel(id) {
+                        log(format!("phone cancelled {name}"));
+                    }
+                    inbox.abort(id, "cancelled on the phone");
+                }
+                InMsg::Display(i) => {
+                    let count = monitors.len().max(1);
+                    if (i as usize) < count && i as u32 != live.display {
+                        live.display = i as u32;
+                        injector.set_area(monitors.get(i as usize).copied(), displays::virtual_screen());
+                        restart_with = Some("display");
                     }
                 }
                 InMsg::Unknown(_) => {}
@@ -574,11 +707,20 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 }
             }
         }
-        if inbox.len() > protocol::MAX_IN_PAYLOAD + 3 {
+        for r in replies {
+            if let Err(e) = ch.send(&r) {
+                return Err(send_failed(e));
+            }
+        }
+        if inbuf.len() > protocol::MAX_IN_PAYLOAD + 3 {
             return Err("phone sent an oversized message".into());
         }
 
         match cmds.try_recv() {
+            Ok(Command::SendFile(p)) => match outbox.add(&p) {
+                Ok(name) => log(format!("{name} queued for the phone")),
+                Err(e) => log(format!("can't send file: {e}")),
+            },
             Ok(cmd) => match st.command(cmd) {
                 Some(Command::Disconnect) => {
                     ch.close();
@@ -595,6 +737,30 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         }
         st.tick();
     }
+}
+
+fn file_outcome(o: &crate::files::Outcome, log: &Log, sink: &Sink, epoch: Instant) -> Vec<u8> {
+    if o.ok {
+        log(format!("file from the phone saved: {}", o.message));
+        sink(Event::FileReceived { path: o.message.clone() });
+    } else {
+        log(format!("file from the phone failed: {}", o.message));
+    }
+    protocol::encode_message(protocol::TYPE_FILE_RESULT, now_us(epoch), &protocol::file_result(o.id, o.ok, &o.message))
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{} KB", b.div_ceil(1024)),
+    }
+}
+
+/// Stream info, then the first frame of a newly started encoder.
+fn send_first(ch: &mut TlsChannel, info: &[u8], frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
+    ch.send(&protocol::encode_message(protocol::TYPE_STREAM_INFO, now_us(epoch), info))?;
+    send_frame(ch, frame, epoch)
 }
 
 /// Tries each capture path in turn and returns the first that produces a frame, and its path.
