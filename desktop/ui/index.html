@@ -22,7 +22,15 @@
     </section>
 
     <section class="card">
-      <h2>How phones can connect</h2>
+      <h2>Connection mode</h2>
+      <p class="sub">Pick one. Only that way is open; the firewall and the app refuse the others.</p>
+      <div class="seg" id="mode">
+        <button type="button" data-mode="l">Home Wi-Fi</button>
+        <button type="button" data-mode="t">Tailscale</button>
+        <button type="button" data-mode="i">Internet</button>
+        <button type="button" data-mode="lti">All (automatic)</button>
+      </div>
+      <p class="sub" id="mode-msg"></p>
       <p class="sub" id="reach-lan"></p>
       <p class="sub" id="reach-ts"></p>
       <p class="sub" id="reach-router"></p>
@@ -92,10 +100,6 @@
           <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
           <label class="check"><input type="checkbox" name="gamepad"> Let the phone act as an Xbox controller</label>
           <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
-          <p class="sub">Phones may connect through (the Windows firewall opens only these):</p>
-          <label class="check"><input type="checkbox" name="allow_lan"> Home Wi-Fi (same network as this PC)</label>
-          <label class="check"><input type="checkbox" name="allow_tailscale"> Tailscale (from anywhere, nothing opened to the internet)</label>
-          <label class="check"><input type="checkbox" name="allow_internet"> Internet through a router port (UPnP; widest)</label>
           <div class="grid">
             <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
             <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>

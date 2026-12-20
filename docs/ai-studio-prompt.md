@@ -22,6 +22,18 @@ SCREENS
    - Text: "Paired with <hostName>. The connection is encrypted and only this phone is allowed in."
    - The saved routes, one per line: "Home Wi-Fi: <lan>", "Tailscale: <ts>" and "Internet: <wan>" (only the
      ones that are saved). An "Edit" button lets the user correct the home Wi-Fi address (IP:port).
+   - "Connection mode": a segmented switch with four choices, saved in SharedPreferences as connectionMode:
+     "Home Wi-Fi" (value "l", the default), "Tailscale" ("t"), "Internet" ("i") and "Automatic" ("auto").
+     The user picks it by hand; the app never changes it on its own. Under the switch show one line:
+     - Home Wi-Fi: "Connects only over your home Wi-Fi (<lan>)."
+     - Tailscale: "Connects only through Tailscale (<ts>). Turn Tailscale on in its app first." If no
+       Tailscale address is saved: "No Tailscale address yet: install Tailscale on the PC and connect once
+       at home."
+     - Internet: "Connects only through your router's internet address (<wan>)." If none saved: "No internet
+       address yet: choose Internet or All in the PC app's Connection mode and connect once at home."
+     - Automatic: "Tries home Wi-Fi, then Tailscale, then internet."
+     If the chosen letter is not in allowedRoutes (see message type 5), show in orange: "The PC currently
+     doesn't allow this mode. Pick the same mode in the PC app's Connection mode box."
    - Button "Connect" opens the stream screen.
    - Button "Unpair and pair again" deletes the saved pairing.
    - A "Settings" section, saved in SharedPreferences:
@@ -41,7 +53,7 @@ SCREENS
      VideoView or WebView.
    - Center the video and letterbox it to its aspect ratio (16:9 video on a 20:9 screen must not stretch).
    - A small round semi-transparent button in the top-right corner opens a toolbar overlay (a row of icon
-     buttons with text labels, horizontally scrollable if it does not fit) with: Keyboard, Mode (shows
+     buttons with text labels, horizontally scrollable if it does not fit) with: Keyboard, Route (shows the connection mode, tap to pick another; see CONNECTION step 0), Mode (shows
      "Trackpad" or "Direct touch", tap to switch), Gamepad on/off, Games, Send file, Monitor (only when the PC
      reports more than one monitor; shows "Monitor 1 of 2", tap for the next), Sound on/off, Send clipboard
      to PC, Stats on/off, Disconnect. The toolbar hides after 4 seconds without use.
@@ -87,15 +99,29 @@ fingerprint, hostName, and a 32-byte device token.
 CONNECTION (TLS 1.3 with a pinned certificate)
 ==================================================
 
-0. ROUTES. Try the saved addresses in this order and use the first that completes steps 1 to 6:
-   home Wi-Fi (lanAddress, connect timeout 1.5 s), then Tailscale (tailscaleAddress, 4 s), then internet
-   (internetAddress, 5 s). Skip empty ones and ones not in allowedRoutes (see message type 5). While trying, show "Connecting via home Wi-Fi…", "…via
-   Tailscale…", "…via internet…". Remember the route that worked and show it in the stats overlay.
-   A pinned-certificate mismatch or a status 1–4 answer stops the search at once (show that error).
-   If every route fails, show: "Couldn't reach <hostName>. At home: use the same Wi-Fi as the PC. Away
-   from home: turn on Tailscale on this phone (same account as the PC), or check 'Away from home' in the
-   PC app." Pairing always uses the a address (pairing is done at home). Auto-reconnect uses the same
-   order.
+0. ROUTES. The route comes from connectionMode, chosen by hand (see the paired home screen):
+   - "l": only lanAddress (connect timeout 3 s). "t": only tailscaleAddress (6 s). "i": only internetAddress
+     (8 s). Never fall back to another route in these modes, and do not skip the chosen route because of
+     allowedRoutes (just try it; the PC refuses it if that mode is off there).
+   - "auto": try home Wi-Fi (1.5 s), then Tailscale (4 s), then internet (5 s), skipping empty ones and ones
+     not in allowedRoutes; the first that completes steps 1 to 6 wins.
+   While connecting show "Connecting via home Wi-Fi…", "…via Tailscale…" or "…via internet…". Show the
+   route in use in the stats overlay. A pinned-certificate mismatch or a status 1–4 answer stops at once
+   (show that error). If the chosen route fails (connect timeout, refused or reset), show for the mode:
+   - l: "Couldn't reach <hostName> on home Wi-Fi. Use the same Wi-Fi as the PC, and check that the PC app's
+     Connection mode is Home Wi-Fi or All."
+   - t: "Couldn't reach <hostName> through Tailscale. Turn Tailscale on in its app on this phone (same account
+     as the PC), check the PC shows Connected in Tailscale, and that the PC app's Connection mode is
+     Tailscale or All."
+   - i: "Couldn't reach <hostName> over the internet. The PC app's Connection mode must be Internet or All and
+     its router port must say open."
+   - auto: "Couldn't reach <hostName> any way. At home use the same Wi-Fi as the PC; away from home turn on
+     Tailscale on this phone."
+   Pairing uses the a address from the link (it is the PC's chosen mode's address). Auto-reconnect uses only
+   the chosen mode's route (all three in "auto").
+   While streaming, the toolbar has a "Route: <Home Wi-Fi|Tailscale|Internet|Automatic>" button that opens
+   the same four choices; picking another one saves it, disconnects cleanly and connects again with it
+   (show "Switching to <mode>…").
 1. Open a plain TCP Socket to the address: the route's connect timeout, TCP_NODELAY on, receive buffer 1 MB, read timeout 10 s.
 2. Wrap it with SSLSocketFactory.createSocket(socket, host, port, true). Set enabledProtocols = ["TLSv1.3"].
 3. Use an SSLContext("TLS") initialised with a custom X509TrustManager that trusts exactly one certificate:

@@ -29,18 +29,19 @@ function renderStatus(s) {
   $("pair").disabled = s.state === "starting" || s.state === "stopped";
 
   const allow = currentSettings || {};
+  renderMode();
   $("reach-ts").textContent = allow.allow_tailscale === false
-    ? "Tailscale: turned off in settings."
+    ? "Tailscale: off (not the chosen connection mode)."
     : s.tailscale
       ? `Tailscale: ready at ${s.tailscale}. Works from anywhere when Tailscale is on in the phone.`
       : "Tailscale: not running on this PC. Install and sign in to Tailscale to connect from anywhere.";
   $("reach-router").textContent = allow.allow_internet === false
-    ? "Internet (router port): turned off in settings."
+    ? "Internet (router port): off (not the chosen connection mode)."
     : s.router
       ? s.router.charAt(0).toUpperCase() + s.router.slice(1)
       : "Router port: checking…";
   $("reach-lan").textContent = allow.allow_lan === false
-    ? "Home Wi-Fi: turned off in settings."
+    ? "Home Wi-Fi: off (not the chosen connection mode)."
     : "Home Wi-Fi: allowed.";
 
   const pad = allow.gamepad === false ? "off" : s.gamepad;
@@ -153,9 +154,9 @@ $("settings").addEventListener("submit", async (e) => {
     control: f.elements.control.checked,
     clipboard: f.elements.clipboard.checked,
     start_with_windows: f.elements.start_with_windows.checked,
-    allow_lan: f.elements.allow_lan.checked,
-    allow_tailscale: f.elements.allow_tailscale.checked,
-    allow_internet: f.elements.allow_internet.checked,
+    allow_lan: currentSettings.allow_lan,
+    allow_tailscale: currentSettings.allow_tailscale,
+    allow_internet: currentSettings.allow_internet,
     codec: f.elements.codec.value,
     gamepad: f.elements.gamepad.checked,
   };
@@ -211,6 +212,38 @@ $("send-file").onclick = () => invoke("send_file").catch((e) => alert(e));
 $("open-received").onclick = () => invoke("open_received").catch((e) => alert(e));
 $("pad-install").onclick = () => invoke("install_gamepad_driver");
 $("pad-recheck").onclick = () => invoke("restart_engine");
+
+function modeCode(s) {
+  return (s.allow_lan ? "l" : "") + (s.allow_tailscale ? "t" : "") + (s.allow_internet ? "i" : "");
+}
+
+function renderMode() {
+  if (!currentSettings) return;
+  const code = modeCode(currentSettings);
+  document.querySelectorAll("#mode button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.mode === code);
+  });
+}
+
+document.querySelectorAll("#mode button").forEach((b) => {
+  b.onclick = async () => {
+    if (!currentSettings) return;
+    const m = b.dataset.mode;
+    const next = { ...currentSettings, allow_lan: m.includes("l"), allow_tailscale: m.includes("t"), allow_internet: m.includes("i") };
+    $("mode-msg").textContent = "Switching…";
+    try {
+      await invoke("save_settings", { settings: next });
+      currentSettings = next;
+      renderMode();
+      if (lastStatus) renderStatus(lastStatus);
+      $("mode-msg").textContent = m === "lti"
+        ? "Phones may connect any way. Pick the same mode on the phone."
+        : `Only ${b.textContent} is open now. Pick the same mode on the phone.`;
+    } catch (err) {
+      $("mode-msg").textContent = String(err);
+    }
+  };
+});
 
 $("pair").onclick = () => invoke("open_pairing");
 $("cancel-pair").onclick = () => invoke("close_pairing");
