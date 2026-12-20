@@ -14,7 +14,7 @@ use crate::config::Routes;
 /// Marker stored in the rule's description so we can tell which routes it allows.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn scope_tag(routes: Routes) -> String {
-    format!("rph-routes:{}", routes.code())
+    format!("rph-routes2:{}", routes.code())
 }
 
 #[cfg(windows)]

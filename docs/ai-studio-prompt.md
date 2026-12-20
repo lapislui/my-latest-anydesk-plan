@@ -117,7 +117,12 @@ CONNECTION (TLS 1.3 with a pinned certificate)
      its router port must say open."
    - auto: "Couldn't reach <hostName> any way. At home use the same Wi-Fi as the PC; away from home turn on
      Tailscale on this phone."
-   Pairing uses the a address from the link (it is the PC's chosen mode's address). Auto-reconnect uses only
+   Pairing ignores connectionMode: it tries the link's a address (home Wi-Fi, 3 s) first, then t (6 s), then w
+   (8 s), whichever are present, and uses the first that answers (the PC lets home Wi-Fi in while its QR
+   code shows, in every mode). After pairing, save t and w from the link, and keep streaming on the
+   connection that paired. If the saved connectionMode is "t" and the link had no t, show once: "The PC's
+   code had no Tailscale address. Start Tailscale on the PC; the address is saved on the next connection."
+   Auto-reconnect uses only
    the chosen mode's route (all three in "auto").
    While streaming, the toolbar has a "Route: <Home Wi-Fi|Tailscale|Internet|Automatic>" button that opens
    the same four choices; picking another one saves it, disconnects cleanly and connects again with it

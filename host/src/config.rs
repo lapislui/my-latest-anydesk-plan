@@ -92,15 +92,14 @@ impl Routes {
         self.lan || self.tailscale || self.internet
     }
 
-    /// Windows Firewall RemoteAddress list for these routes.
+    /// Windows Firewall RemoteAddress list for these routes. The home network is always let
+    /// through the firewall because pairing happens at home; the host itself refuses home-network
+    /// phones in other modes unless the pairing QR code is showing.
     pub fn firewall_remote(&self) -> String {
         if self.internet {
             return "Any".into();
         }
-        let mut parts = Vec::new();
-        if self.lan {
-            parts.push("LocalSubnet");
-        }
+        let mut parts = vec!["LocalSubnet"];
         if self.tailscale {
             parts.push("100.64.0.0/10");
             parts.push("fd7a:115c:a1e0::/48");
@@ -303,7 +302,7 @@ mod tests {
         assert_eq!(c.routes, Routes { lan: true, tailscale: true, internet: false });
         assert_eq!(c.routes.code(), "lt");
         assert_eq!(c.routes.firewall_remote(), "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48");
-        assert_eq!(Routes::from_code("t").firewall_remote(), "100.64.0.0/10,fd7a:115c:a1e0::/48");
+        assert_eq!(Routes::from_code("t").firewall_remote(), "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48");
         assert_eq!(Routes::default().firewall_remote(), "Any");
         assert_eq!(parse(&["--firewall-scope", "l"]).unwrap().routes, Routes::from_code("l"));
         assert!(parse(&["--no-lan", "--no-tailscale", "--no-internet"]).is_err());

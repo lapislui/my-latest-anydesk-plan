@@ -187,12 +187,20 @@ impl State<'_> {
         match PairingWindow::open() {
             Ok(w) => {
                 let internet = self.internet();
-                let lan = self.routes.lan.then(|| self.address.clone());
-                // The QR's main address is the first allowed route that exists.
-                let Some(main) = lan.clone().or_else(|| self.tailscale.clone()).or_else(|| internet.clone()) else {
-                    (self.log)("can't pair: none of the allowed routes is available (turn on home Wi-Fi in settings, or start Tailscale)".into());
+                // Pairing normally happens at home, so the QR's main address is always the home
+                // network one (allowed while the QR shows, whatever the connection mode). The
+                // Tailscale and internet addresses ride along for the phone to use later.
+                let lan = (!self.address.starts_with("0.0.0.0")).then(|| self.address.clone());
+                let Some(main) = lan.or_else(|| self.tailscale.clone()).or_else(|| internet.clone()) else {
+                    (self.log)("can't pair: this PC's network address wasn't found (is it connected to Wi-Fi or a cable?)".into());
                     return;
                 };
+                if self.routes.tailscale && !self.routes.lan && self.tailscale.is_none() {
+                    (self.log)("pairing: Tailscale isn't running on this PC, so the code has no Tailscale address. Start Tailscale, then show the code again".into());
+                }
+                if self.routes.internet && !self.routes.lan && internet.is_none() {
+                    (self.log)("pairing: the router port isn't open, so the code has no internet address yet".into());
+                }
                 let ts = if main == self.tailscale.clone().unwrap_or_default() { None } else { self.tailscale.as_deref() };
                 let link = w.link(&main, &self.fingerprint, &host_name(), ts, internet.as_deref());
                 self.window = Some(w);
@@ -337,7 +345,8 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
                 drop(stream); // too many failed attempts from this internet address
                 continue;
             }
-            if let Some(route) = route_refused(a.ip(), cfg.routes) {
+            let pairing_at_home = st.window.as_ref().is_some_and(|w| w.is_open()) && reach::is_private(a.ip()) && !reach::is_tailscale(a.ip());
+            if let Some(route) = route_refused(a.ip(), cfg.routes).filter(|_| !pairing_at_home) {
                 log(format!("refused connection from {peer}: {route} connections are turned off in settings"));
                 drop(stream);
                 continue;
