@@ -388,7 +388,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
             Ok((mut ch, name)) => {
                 st.refresh_reach();
                 let internet = st.internet();
-                let info = protocol::host_info(&st.address, st.tailscale.as_deref(), internet.as_deref(), &cfg.routes.code());
+                let info = protocol::host_info(&st.address, st.tailscale.as_deref(), internet.as_deref(), &cfg.routes.code(), &discovery::pc_id(&st.fingerprint));
                 if ch.send(&protocol::encode_message(protocol::TYPE_HOST_INFO, 0, &info)).is_err() {
                     continue;
                 }

@@ -24,7 +24,7 @@
 //!     type 6 audio: u32 sample_rate, u8 channels, then one Opus packet (10 ms)
 //!     type 4 clipboard text from the PC (UTF-8)
 //!     type 5 host addresses, sent once right after the reply: UTF-8 lines "key=value\n" with
-//!            lan=<IP:port> and routes=<letters l,t,i of the allowed routes> always,
+//!            lan=<IP:port>, routes=<letters l,t,i of the allowed routes> and id=<9-digit PC ID> always,
 //!            ts=<Tailscale IP:port> and wan=<internet IP:port> when available
 //!     type 7 stream info, sent right before the first frame of every (re)started stream:
 //!            UTF-8 lines codec=<h264|hevc>, display=<index>, displays=<count>,
@@ -178,8 +178,8 @@ pub fn audio_payload(sample_rate: u32, channels: u8, pcm_le: &[u8]) -> Vec<u8> {
     p
 }
 
-pub fn host_info(lan: &str, tailscale: Option<&str>, internet: Option<&str>, routes: &str) -> Vec<u8> {
-    let mut s = format!("lan={lan}\nroutes={routes}\n");
+pub fn host_info(lan: &str, tailscale: Option<&str>, internet: Option<&str>, routes: &str, id: &str) -> Vec<u8> {
+    let mut s = format!("lan={lan}\nroutes={routes}\nid={id}\n");
     if let Some(t) = tailscale {
         s.push_str(&format!("ts={t}\n"));
     }
@@ -326,6 +326,6 @@ mod tests {
     fn reply_and_audio_layout() {
         assert_eq!(reply(STATUS_BAD_CODE), b"RPH3\x03".to_vec());
         assert_eq!(audio_payload(48000, 2, &[1, 2]), vec![0, 0, 0xbb, 0x80, 2, 1, 2]);
-        assert_eq!(host_info("192.168.1.6:47900", Some("100.80.1.2:47900"), None, "lt"), b"lan=192.168.1.6:47900\nroutes=lt\nts=100.80.1.2:47900\n".to_vec());
+        assert_eq!(host_info("192.168.1.6:47900", Some("100.80.1.2:47900"), None, "lt", "123456789"), b"lan=192.168.1.6:47900\nroutes=lt\nid=123456789\nts=100.80.1.2:47900\n".to_vec());
     }
 }
