@@ -5,8 +5,17 @@
 //!     kind 1 (AUTH): 32-byte device token
 //!     kind 2 (PAIR): 16-byte pairing secret from the QR, 32-byte new device token,
 //!                    u8 name_len, name (UTF-8, max 64 bytes)
+//!     kind 3 (REQUEST, connect by ID and wait for Accept on the PC): 32-byte new device token,
+//!                    u8 name_len, name. The host answers within 35 s.
+//!     kind 4 (LOGIN, connect by ID with an account's PIN or password, SRP-6a, see srp.rs):
+//!                    u8 user_len, user, 256-byte A, 32-byte new device token, u8 name_len, name.
+//!                    Host replies b"RPH3" 7, 16-byte salt, 256-byte B; phone sends 32-byte M1;
+//!                    host replies b"RPH3" 0 + 32-byte M2 (phone must check it) or a failure status.
 //! Host -> phone reply: b"RPH3", u8 status (0 ok, 1 unknown device, 2 not in pairing mode,
-//!     3 wrong or expired pairing code, 4 bad request). Anything but 0 closes the connection.
+//!     3 wrong or expired pairing code / wrong PIN or password, 4 bad request, 5 declined on the PC,
+//!     6 nobody answered on the PC, 7 login continues (kind 4 only), 8 account locked for 15 minutes
+//!     after too many wrong tries, 9 this way of connecting is turned off on the PC).
+//!     Anything but 0 and 7 closes the connection.
 //!
 //! Then host -> phone messages:  u32 payload_len, u8 type, u64 host_time_us, payload
 //!     type 0 video frame, 1 video keyframe (Annex-B H.264 access unit)
@@ -58,6 +67,13 @@ pub const STATUS_UNKNOWN_DEVICE: u8 = 1;
 pub const STATUS_NOT_PAIRING: u8 = 2;
 pub const STATUS_BAD_CODE: u8 = 3;
 pub const STATUS_BAD_REQUEST: u8 = 4;
+pub const STATUS_DECLINED: u8 = 5;
+pub const STATUS_NO_ANSWER: u8 = 6;
+pub const STATUS_CONTINUE: u8 = 7;
+pub const STATUS_LOCKED: u8 = 8;
+pub const STATUS_OFF: u8 = 9;
+pub const HELLO_REQUEST: u8 = 3;
+pub const HELLO_LOGIN: u8 = 4;
 
 pub const TYPE_VIDEO: u8 = 0;
 pub const TYPE_KEYFRAME: u8 = 1;

@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 
+use crate::accounts::{Accounts, Lockout};
 use crate::adapt::Adapter;
+use crate::discovery::{self, Responder};
+use crate::srp;
 use crate::reach::{self, Guard, RouterPort, RouterState};
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
@@ -50,7 +53,11 @@ const STREAM_TICK: Duration = Duration::from_millis(2);
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Ready for phones at `address` (LAN IP:port).
-    Listening { address: String, fingerprint: String },
+    Listening { address: String, fingerprint: String, id: String, code: String },
+    /// Someone asks to connect by ID; answer with `Command::AnswerRequest` within 30 s.
+    AccessRequest { id: u32, name: String, peer: String, code: String },
+    /// The request was answered, timed out or the device gave up.
+    AccessRequestClosed { id: u32 },
     /// How the PC can be reached from outside the home Wi-Fi changed.
     Reach { tailscale: Option<String>, internet: Option<String>, router: String },
     /// A phone can pair by scanning `link` as a QR code, until `expires_in` runs out.
@@ -78,6 +85,8 @@ pub enum Command {
     Disconnect,
     /// Send this file to the connected phone.
     SendFile(PathBuf),
+    /// Answer to `Event::AccessRequest`. `remember` lets the device back in later without asking.
+    AnswerRequest { id: u32, accept: bool, remember: bool },
     /// End everything; the engine thread exits.
     Stop,
 }
@@ -149,6 +158,10 @@ struct State<'a> {
     tailscale: Option<String>,
     guard: Guard,
     pad: PadStatus,
+    lockout: Lockout,
+    requests: u32,
+    /// A Stop arrived while waiting for an Accept click.
+    stop_requested: bool,
 }
 
 impl State<'_> {
@@ -227,6 +240,7 @@ impl State<'_> {
         match cmd {
             Command::OpenPairing => self.open_pairing(),
             Command::ClosePairing => self.close_pairing(),
+            Command::AnswerRequest { .. } => {} // the request already ended
             Command::SendFile(p) => {
                 (self.log)(format!("can't send {}: no phone is connected", p.display()));
             }
@@ -290,8 +304,20 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         tailscale: None,
         guard: Guard::new(),
         pad: PadStatus::Off,
+        lockout: Lockout::default(),
+        requests: 0,
+        stop_requested: false,
     };
-    sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
+    let pc_id = discovery::pc_id(&st.fingerprint);
+    sink(Event::Listening {
+        address: st.address.clone(),
+        fingerprint: st.fingerprint.clone(),
+        id: pc_id.clone(),
+        code: discovery::check_code(&st.fingerprint),
+    });
+    log(format!("this PC's ID is {}", discovery::pretty_id(&pc_id)));
+    // Answers "where is PC <ID>?" on the home network and Tailscale. Dropped when run() ends.
+    let _finder = Responder::start(cfg.port, pc_id, host_name(), st.fingerprint.clone(), Arc::clone(&log));
     log(format!("phones may connect via: {}", cfg.routes));
     if cfg.routes.tailscale {
         st.tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{}", cfg.port));
@@ -354,7 +380,11 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         }
         // Re-read every time: the PC app may have removed a phone.
         let mut devices = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
-        match admit(stream, &tls_cfg, &mut devices, &mut st) {
+        let admitted = admit(stream, &tls_cfg, &mut devices, &mut st, cfg, cmds, &peer);
+        if st.stop_requested {
+            return Ok(());
+        }
+        match admitted {
             Ok((mut ch, name)) => {
                 st.refresh_reach();
                 let internet = st.internet();
@@ -393,6 +423,9 @@ fn admit(
     tls_cfg: &Arc<ServerConfig>,
     devices: &mut PairedDevices,
     st: &mut State,
+    cfg: &Config,
+    cmds: &Receiver<Command>,
+    peer: &str,
 ) -> Result<(TlsChannel, String), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -400,15 +433,21 @@ fn admit(
     stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
     let mut ch = TlsChannel::accept(stream, Arc::clone(tls_cfg)).map_err(|e| format!("TLS handshake failed: {e}"))?;
 
-    let (status, name) = read_hello(&mut ch, devices, st)?;
-    ch.send(&protocol::reply(status)).map_err(|e| format!("reply failed: {e}"))?;
+    let (status, name, extra) = read_hello(&mut ch, devices, st, cfg, cmds, peer)?;
+    let mut reply = protocol::reply(status);
+    reply.extend_from_slice(&extra);
+    ch.send(&reply).map_err(|e| format!("reply failed: {e}"))?;
     if status != protocol::STATUS_OK {
         ch.close();
         thread::sleep(REJECT_DELAY);
         let why = match status {
             protocol::STATUS_UNKNOWN_DEVICE => "not a paired phone (open pairing to add it)",
             protocol::STATUS_NOT_PAIRING => "tried to pair, but pairing is closed",
-            protocol::STATUS_BAD_CODE => "wrong or expired pairing code",
+            protocol::STATUS_BAD_CODE => "wrong pairing code, PIN or password",
+            protocol::STATUS_DECLINED => "request declined on this PC",
+            protocol::STATUS_NO_ANSWER => "nobody accepted the request within 30 s",
+            protocol::STATUS_LOCKED => "account locked for 15 minutes after too many wrong PINs or passwords",
+            protocol::STATUS_OFF => "that way of connecting is turned off in settings",
             _ => "malformed request (is the phone app up to date?)",
         };
         return Err(why.into());
@@ -417,53 +456,207 @@ fn admit(
     Ok((ch, name))
 }
 
-fn read_hello(ch: &mut TlsChannel, devices: &mut PairedDevices, st: &mut State) -> Result<(u8, String), String> {
+/// How long the PC waits for someone to click Accept.
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
+
+type Hello = (u8, String, Vec<u8>);
+
+fn read_name(ch: &mut TlsChannel) -> Result<Option<String>, String> {
+    let mut len = [0u8; 1];
+    ch.read_exact(&mut len).map_err(|e| format!("hello: {e}"))?;
+    if len[0] as usize > protocol::MAX_NAME_LEN {
+        return Ok(None);
+    }
+    let mut name = vec![0u8; len[0] as usize];
+    ch.read_exact(&mut name).map_err(|e| format!("hello: {e}"))?;
+    Ok(Some(String::from_utf8_lossy(&name).to_string()))
+}
+
+fn fail(status: u8) -> Result<Hello, String> {
+    Ok((status, String::new(), Vec::new()))
+}
+
+fn read_hello(
+    ch: &mut TlsChannel,
+    devices: &mut PairedDevices,
+    st: &mut State,
+    cfg: &Config,
+    cmds: &Receiver<Command>,
+    peer: &str,
+) -> Result<Hello, String> {
     let io = |e: io::Error| format!("hello: {e}");
     let mut head = [0u8; 5];
     ch.read_exact(&mut head).map_err(io)?;
     if &head[..4] != protocol::MAGIC {
-        return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+        return fail(protocol::STATUS_BAD_REQUEST);
     }
     match head[4] {
         protocol::HELLO_AUTH => {
             let mut token = [0u8; protocol::TOKEN_LEN];
             ch.read_exact(&mut token).map_err(io)?;
             Ok(match devices.find(&token) {
-                Some(name) => (protocol::STATUS_OK, name.to_string()),
-                None => (protocol::STATUS_UNKNOWN_DEVICE, String::new()),
+                Some(name) => (protocol::STATUS_OK, name.to_string(), Vec::new()),
+                None => (protocol::STATUS_UNKNOWN_DEVICE, String::new(), Vec::new()),
             })
         }
         protocol::HELLO_PAIR => {
             let mut secret = [0u8; protocol::SECRET_LEN];
             let mut token = [0u8; protocol::TOKEN_LEN];
-            let mut len = [0u8; 1];
             ch.read_exact(&mut secret).map_err(io)?;
             ch.read_exact(&mut token).map_err(io)?;
-            ch.read_exact(&mut len).map_err(io)?;
-            if len[0] as usize > protocol::MAX_NAME_LEN {
-                return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
-            }
-            let mut name = vec![0u8; len[0] as usize];
-            ch.read_exact(&mut name).map_err(io)?;
-            let name = String::from_utf8_lossy(&name).to_string();
+            let Some(name) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
 
             let Some(w) = st.window.as_ref().filter(|w| w.is_open()) else {
-                return Ok((protocol::STATUS_NOT_PAIRING, String::new()));
+                return fail(protocol::STATUS_NOT_PAIRING);
             };
             if !w.matches(&secret) {
-                return Ok((protocol::STATUS_BAD_CODE, String::new()));
+                return fail(protocol::STATUS_BAD_CODE);
             }
             if token.iter().all(|b| *b == 0) {
-                return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+                return fail(protocol::STATUS_BAD_REQUEST);
             }
             devices.add(&token, &name).map_err(|e| format!("could not save paired phone: {e}"))?;
             let saved = devices.names().last().cloned().unwrap_or(name);
             (st.sink)(Event::Paired { name: saved.clone() });
             st.close_pairing(); // single use
-            Ok((protocol::STATUS_OK, saved))
+            Ok((protocol::STATUS_OK, saved, Vec::new()))
         }
-        _ => Ok((protocol::STATUS_BAD_REQUEST, String::new())),
+        protocol::HELLO_REQUEST => {
+            let mut token = [0u8; protocol::TOKEN_LEN];
+            ch.read_exact(&mut token).map_err(io)?;
+            let Some(name) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
+            if cfg.no_requests {
+                return fail(protocol::STATUS_OFF);
+            }
+            if token.iter().all(|b| *b == 0) {
+                return fail(protocol::STATUS_BAD_REQUEST);
+            }
+            let name = clean_name(&name);
+            st.requests = st.requests.wrapping_add(1);
+            let id = st.requests;
+            (st.log)(format!("{name} ({peer}) asks to connect; waiting for Accept on this PC"));
+            (st.sink)(Event::AccessRequest {
+                id,
+                name: name.clone(),
+                peer: peer.to_string(),
+                code: discovery::check_code(&st.fingerprint),
+            });
+            let answer = wait_for_answer(id, st, cmds);
+            (st.sink)(Event::AccessRequestClosed { id });
+            match answer {
+                Some((true, remember)) => {
+                    if remember {
+                        devices.add(&token, &name).map_err(|e| format!("could not save device: {e}"))?;
+                        (st.sink)(Event::Paired { name: name.clone() });
+                    }
+                    Ok((protocol::STATUS_OK, name, Vec::new()))
+                }
+                Some((false, _)) => fail(protocol::STATUS_DECLINED),
+                None => fail(protocol::STATUS_NO_ANSWER),
+            }
+        }
+        protocol::HELLO_LOGIN => {
+            let Some(user) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
+            let mut public_a = [0u8; srp::LEN];
+            let mut token = [0u8; protocol::TOKEN_LEN];
+            ch.read_exact(&mut public_a).map_err(io)?;
+            ch.read_exact(&mut token).map_err(io)?;
+            let Some(name) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
+            if cfg.no_accounts {
+                return fail(protocol::STATUS_OFF);
+            }
+            if token.iter().all(|b| *b == 0) {
+                return fail(protocol::STATUS_BAD_REQUEST);
+            }
+            let now = Instant::now();
+            if st.lockout.locked(&user, now) {
+                return fail(protocol::STATUS_LOCKED);
+            }
+            let accounts = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string())?;
+            // Unknown usernames get a made-up salt and verifier, so the answer looks the same and
+            // nobody can find out which usernames exist.
+            let (salt, verifier, known) = match accounts.find(&user) {
+                Some(a) => (a.salt(), a.verifier(), true),
+                None => {
+                    let fake_salt = ring::digest::digest(&ring::digest::SHA256, format!("{}:{}", st.fingerprint, user.to_lowercase()).as_bytes());
+                    let salt = fake_salt.as_ref()[..srp::SALT_LEN].to_vec();
+                    let v = srp::verifier(&user, &hex_str(&srp::random_bytes::<16>()), &salt);
+                    (salt, v.to_vec(), false)
+                }
+            };
+            let server = srp::Server::new(&verifier);
+            let mut step = protocol::reply(protocol::STATUS_CONTINUE);
+            step.extend_from_slice(&salt);
+            step.extend_from_slice(&server.public_b);
+            ch.send(&step).map_err(|e| format!("login: {e}"))?;
+            let mut m1 = [0u8; 32];
+            ch.read_exact(&mut m1).map_err(io)?;
+            let fp = fingerprint_bytes(&st.fingerprint);
+            match server.verify(&public_a, &m1, &fp).filter(|_| known) {
+                Some(m2) => {
+                    st.lockout.succeeded(&user);
+                    let account = accounts.find(&user).map(|a| a.user.clone()).unwrap_or_else(|| user.trim().to_string());
+                    let label = format!("{} ({account})", clean_name(&name));
+                    devices.add(&token, &label).map_err(|e| format!("could not save device: {e}"))?;
+                    (st.sink)(Event::Paired { name: label.clone() });
+                    (st.log)(format!("{label} logged in with the account's {}", if accounts.find(&user).map(|a| a.kind) == Some(crate::accounts::Kind::Pin) { "PIN" } else { "password" }));
+                    Ok((protocol::STATUS_OK, label, m2.to_vec()))
+                }
+                None => {
+                    st.lockout.failed(&user, now);
+                    fail(protocol::STATUS_BAD_CODE)
+                }
+            }
+        }
+        _ => fail(protocol::STATUS_BAD_REQUEST),
     }
+}
+
+/// Waits for the PC user's Accept / Decline. None = no answer in time.
+fn wait_for_answer(id: u32, st: &mut State, cmds: &Receiver<Command>) -> Option<(bool, bool)> {
+    let until = Instant::now() + REQUEST_WAIT;
+    while Instant::now() < until {
+        match cmds.recv_timeout(Duration::from_millis(100)) {
+            Ok(Command::AnswerRequest { id: answered, accept, remember }) if answered == id => {
+                return Some((accept, remember));
+            }
+            Ok(Command::Stop) => {
+                st.stop_requested = true;
+                return Some((false, false));
+            }
+            Ok(other) => {
+                st.command(other);
+            }
+            Err(RecvTimeoutError::Timeout) => st.tick(),
+            Err(RecvTimeoutError::Disconnected) => {
+                st.stop_requested = true;
+                return Some((false, false));
+            }
+        }
+    }
+    None
+}
+
+fn clean_name(name: &str) -> String {
+    let c: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let c = c.trim().to_string();
+    if c.is_empty() {
+        "device".into()
+    } else {
+        c
+    }
+}
+
+fn fingerprint_bytes(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2).unwrap_or("00"), 16).unwrap_or(0);
+    }
+    out
+}
+
+fn hex_str(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>, remote: bool) -> Result<SessionEnd, String> {

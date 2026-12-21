@@ -8,18 +8,22 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const RULE_NAME: &str = "Remote Play host";
+/// Second rule: UDP on the same port, home network and Tailscale only, so phones can find
+/// this PC by its ID.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const FIND_RULE_NAME: &str = "Remote Play host (find by ID)";
 
 use crate::config::Routes;
 
 /// Marker stored in the rule's description so we can tell which routes it allows.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn scope_tag(routes: Routes) -> String {
-    format!("rph-routes2:{}", routes.code())
+    format!("rph-routes3:{}", routes.code())
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{scope_tag, Routes, RULE_NAME};
+    use super::{scope_tag, Routes, FIND_RULE_NAME, RULE_NAME};
     use std::process::{Command, Stdio};
 
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
@@ -51,7 +55,9 @@ mod imp {
              if (-not $r -or @($r).Count -ne 1 -or $r.Description -ne '{tag}') {{ exit 1 }}; \
              $app = ($r | Get-NetFirewallApplicationFilter).Program; \
              $port = ($r | Get-NetFirewallPortFilter).LocalPort; \
+             $f = Get-NetFirewallRule -DisplayName {find} -ErrorAction SilentlyContinue; if (-not $f) {{ exit 1 }}; \
              if ($app -ieq {exe} -and \"$port\" -eq '{port}') {{ exit 0 }} else {{ exit 1 }}",
+            find = ps_quote(FIND_RULE_NAME),
             name = ps_quote(RULE_NAME),
             exe = ps_quote(&exe),
             tag = scope_tag(routes),
@@ -69,8 +75,12 @@ mod imp {
              Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
              Get-NetFirewallPortFilter -Protocol TCP | Where-Object {{ $_.LocalPort -eq '{port}' }} | Get-NetFirewallRule | Remove-NetFirewallRule; \
              New-NetFirewallRule -DisplayName {name} -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} \
-               -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null",
+               -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null; \
+             Get-NetFirewallRule -DisplayName {find} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
+             New-NetFirewallRule -DisplayName {find} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {port} \
+               -Program {exe} -Profile Private -RemoteAddress LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48 | Out-Null",
             name = ps_quote(RULE_NAME),
+            find = ps_quote(FIND_RULE_NAME),
             exe = ps_quote(&exe),
             tag = scope_tag(routes),
         );

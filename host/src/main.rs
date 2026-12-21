@@ -1,9 +1,28 @@
 //! Console host: the same engine as the PC app, with output in the terminal.
 
+use rph_host::accounts::{Accounts, Kind};
 use rph_host::engine::host_name;
 use rph_host::{config, firewall, identity, pairing, Engine, Event};
 
 fn main() {
+    // rph-host --set-account <user> <6-digit PIN or password>: adds or changes an account, then exits.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--set-account") {
+        let (Some(user), Some(secret)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: rph-host --set-account <user> <6-digit PIN or password>");
+            std::process::exit(2);
+        };
+        let kind = if secret.len() == 6 && secret.bytes().all(|b| b.is_ascii_digit()) { Kind::Pin } else { Kind::Password };
+        let result = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string()).and_then(|mut a| a.set(user, kind, secret));
+        match result {
+            Ok(()) => println!("[host] account {user} saved"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let cfg = match config::parse_args(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(msg) => {
@@ -45,7 +64,7 @@ fn main() {
 
 fn print_event(e: Event) {
     match e {
-        Event::Listening { address, fingerprint } => {
+        Event::Listening { address, fingerprint, .. } => {
             println!("[host] listening on {address} as {} (TLS 1.3, paired phones only)", host_name());
             println!("[host] host key fingerprint {}…", &fingerprint[..16]);
         }
@@ -64,6 +83,9 @@ fn print_event(e: Event) {
         Event::Reach { .. } => {}
         // Both are also logged.
         Event::Gamepad { .. } | Event::FileReceived { .. } => {}
+        // The console host can't show an Accept button; requests time out (use the PC app).
+        Event::AccessRequest { name, .. } => println!("[host] {name} asks to connect; the console host can't accept requests, use the PC app or an account PIN"),
+        Event::AccessRequestClosed { .. } => {}
         Event::PairingClosed => println!("[host] pairing closed. To pair another phone, restart with --pair"),
         Event::Paired { name } => println!("[host] paired with {name}"),
         Event::Connected { name, peer } => println!("[host] {name} connected from {peer}"),

@@ -135,6 +135,10 @@ pub struct Config {
     pub codec: Codec,
     /// Don't create virtual game controllers for the phone's gamepad.
     pub no_gamepad: bool,
+    /// Refuse "connect by ID" requests that need someone to click Accept on the PC.
+    pub no_requests: bool,
+    /// Refuse logins with an account's PIN or password (unattended access).
+    pub no_accounts: bool,
     /// Open a 5-minute pairing window and show the QR code.
     pub pair: bool,
     /// Forget every paired phone, then exit.
@@ -164,6 +168,8 @@ impl Default for Config {
             path: CapturePath::Auto,
             codec: Codec::H264,
             no_gamepad: false,
+            no_requests: false,
+            no_accounts: false,
             pair: false,
             unpair_all: false,
             setup_firewall: false,
@@ -197,6 +203,8 @@ OPTIONS:
     --no-input          View only: ignore mouse and keyboard from the phone
     --no-clipboard      Don't sync the clipboard
     --no-gamepad        Don't create virtual Xbox controllers for the phone
+    --no-requests       Refuse connection requests that need Accept on the PC
+    --no-accounts       Refuse PIN / password logins (unattended access)
     --no-lan            Refuse phones on the home network
     --no-tailscale      Refuse phones connecting through Tailscale
     --no-internet       Don't open a router port; refuse phones from the internet
@@ -216,6 +224,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--no-input" => { cfg.no_input = true; continue; }
             "--no-clipboard" => { cfg.no_clipboard = true; continue; }
             "--no-gamepad" => { cfg.no_gamepad = true; continue; }
+            "--no-requests" => { cfg.no_requests = true; continue; }
+            "--no-accounts" => { cfg.no_accounts = true; continue; }
             "--no-lan" => { cfg.routes.lan = false; continue; }
             "--no-tailscale" => { cfg.routes.tailscale = false; continue; }
             "--no-internet" | "--no-router-port" => { cfg.routes.internet = false; continue; }
