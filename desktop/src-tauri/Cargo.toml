@@ -19,6 +19,11 @@ serde_json = "1"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 rph-host = { path = "../../host" }
 
+[target.'cfg(windows)'.dependencies]
+# Windows Hello check before showing or changing accounts and access settings.
+windows = { version = "0.62", features = ["Security_Credentials_UI", "Foundation", "Win32_System_WinRT", "Win32_Foundation"] }
+windows-future = "0.3"
+
 [features]
 # Serve the bundled UI files (always on: there is no dev server in this project).
 default = ["custom-protocol"]

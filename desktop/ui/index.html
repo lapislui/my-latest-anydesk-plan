@@ -7,7 +7,29 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div id="request" class="modal" hidden>
+    <div class="dialog">
+      <div class="title"><span id="req-name"></span> wants to connect</div>
+      <p class="sub">From <span id="req-peer"></span>. Their screen must show the code <b id="req-code"></b>. If it doesn't, decline.</p>
+      <label class="check"><input type="checkbox" id="req-remember"> Let this device in next time without asking</label>
+      <div class="row end">
+        <span class="sub grow" id="req-left"></span>
+        <button id="req-decline" class="secondary">Decline</button>
+        <button id="req-accept">Accept</button>
+      </div>
+    </div>
+  </div>
   <main>
+    <section class="card">
+      <div class="row">
+        <div class="grow">
+          <div class="sub">This PC's ID</div>
+          <div class="pcid" id="pc-id">…</div>
+        </div>
+        <button id="copy-id" class="secondary small">Copy</button>
+      </div>
+    </section>
+
     <section class="card" id="status-card">
       <div class="row">
         <span class="dot" id="dot"></span>
@@ -34,6 +56,36 @@
       <p class="sub" id="reach-lan"></p>
       <p class="sub" id="reach-ts"></p>
       <p class="sub" id="reach-router"></p>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2 class="grow">Who can connect by ID</h2>
+        <button id="unlock" class="secondary">Unlock with Windows Hello</button>
+      </div>
+      <p class="sub" id="access-msg">Locked. Unlock to see or change accounts and access.</p>
+      <div id="access" hidden>
+        <label class="check"><input type="checkbox" id="allow-requests"> Ask me: show Accept / Decline when someone connects by ID</label>
+        <label class="check"><input type="checkbox" id="allow-accounts"> Unattended: allow login with an account's PIN or password</label>
+        <button id="save-access" class="secondary small">Save access</button>
+        <ul id="accounts"></ul>
+        <p class="sub" id="no-accounts">No accounts yet. Add one to connect without anyone at the PC.</p>
+        <div class="grid">
+          <label>Username<input type="text" id="acc-user" autocomplete="off"></label>
+          <label>Type
+            <select id="acc-kind">
+              <option value="pin">6-digit PIN</option>
+              <option value="password">Password</option>
+            </select>
+          </label>
+          <label>PIN or password<input type="password" id="acc-secret" autocomplete="new-password"></label>
+          <label>Repeat<input type="password" id="acc-secret2" autocomplete="new-password"></label>
+        </div>
+        <div class="row end">
+          <span class="sub grow" id="acc-msg"></span>
+          <button id="acc-save">Save account</button>
+        </div>
+      </div>
     </section>
 
     <section class="card">

@@ -4,18 +4,20 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hello;
 mod settings;
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rph_host::identity::{self, PairedDevices};
-use rph_host::{displays, files, gamepad, library};
+use rph_host::accounts::{AccountInfo, Accounts, Kind};
+use rph_host::{discovery, displays, files, gamepad, library};
 use rph_host::{firewall, Command, Engine, Event};
 use serde::Serialize;
 use settings::Settings;
@@ -58,7 +60,24 @@ struct Status {
     received: Option<String>,
     /// Number of monitors that can be streamed.
     displays: usize,
+    /// This PC's 9-digit ID, spaced ("123 456 789").
+    pc_id: Option<String>,
+    /// Short code a device shows when it asks to connect, to check it reached this PC.
+    code: Option<String>,
+    /// A connection request waiting for Accept / Decline.
+    request: Option<Request>,
 }
+
+#[derive(Serialize, Clone)]
+struct Request {
+    id: u32,
+    name: String,
+    peer: String,
+    code: String,
+}
+
+/// How long one Windows Hello check unlocks the access settings.
+const UNLOCK_FOR: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Serialize, Clone)]
 struct GameRow {
@@ -73,6 +92,8 @@ struct Shared {
     log: Mutex<VecDeque<String>>,
     log_file: Mutex<Option<File>>,
     settings: Mutex<Settings>,
+    /// Access settings are unlocked (Windows Hello passed) until this time.
+    unlocked_until: Mutex<Option<Instant>>,
 }
 
 fn main() {
@@ -106,6 +127,7 @@ fn main() {
         log: Mutex::new(VecDeque::new()),
         log_file: Mutex::new(log_file),
         settings: Mutex::new(settings),
+        unlocked_until: Mutex::new(None),
     };
 
     let result = tauri::Builder::default()
@@ -128,6 +150,12 @@ fn main() {
             send_file,
             open_received,
             install_gamepad_driver,
+            answer_request,
+            unlock_access,
+            list_accounts,
+            set_account,
+            remove_account,
+            save_access,
             list_games,
             add_game,
             remove_game,
@@ -246,12 +274,31 @@ fn send(app: &AppHandle, cmd: Command) {
 /// Runs on the engine thread for every engine event.
 fn on_event(app: &AppHandle, event: Event) {
     match event {
-        Event::Listening { address, .. } => {
+        Event::Listening { address, id, code, .. } => {
             log_line(app, format!("ready for phones at {address}"));
             update(app, |s| {
                 s.state = "ready".into();
                 s.address = Some(address);
                 s.error = None;
+                s.pc_id = Some(discovery::pretty_id(&id));
+                s.code = Some(code);
+            });
+        }
+        Event::AccessRequest { id, name, peer, code } => {
+            show_main(app);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_always_on_top(true);
+            }
+            update(app, |s| s.request = Some(Request { id, name, peer, code }));
+        }
+        Event::AccessRequestClosed { id } => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_always_on_top(false);
+            }
+            update(app, |s| {
+                if s.request.as_ref().is_some_and(|r| r.id == id) {
+                    s.request = None;
+                }
             });
         }
         Event::PairingOpen { link, expires_in } => {
@@ -408,7 +455,13 @@ fn get_settings(shared: State<Shared>) -> Settings {
 /// Saves settings and restarts the engine with them. Runs off the UI thread because stopping
 /// the engine can take a moment.
 #[tauri::command(async)]
-fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+fn save_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
+    {
+        // Access switches change only through save_access (Windows Hello).
+        let cur = app.state::<Shared>().settings.lock().unwrap().clone();
+        settings.allow_requests = cur.allow_requests;
+        settings.allow_accounts = cur.allow_accounts;
+    }
     settings.to_config()?; // reject bad values before touching anything
     settings.save(&identity::data_dir()).map_err(|e| format!("could not save settings: {e}"))?;
     *app.state::<Shared>().settings.lock().unwrap() = settings;
@@ -496,5 +549,82 @@ fn remove_game(id: String) -> Result<Vec<GameRow>, String> {
 fn launch_game(app: AppHandle, id: String) -> Result<(), String> {
     let name = library::launch(&identity::data_dir(), &id)?;
     log_line(&app, format!("starting {name}"));
+    Ok(())
+}
+
+#[tauri::command]
+fn answer_request(app: AppHandle, id: u32, accept: bool, remember: bool) {
+    send(&app, Command::AnswerRequest { id, accept, remember });
+}
+
+fn is_unlocked(app: &AppHandle) -> bool {
+    app.state::<Shared>().unlocked_until.lock().unwrap().is_some_and(|t| Instant::now() < t)
+}
+
+fn require_unlock(app: &AppHandle) -> Result<(), String> {
+    if is_unlocked(app) {
+        Ok(())
+    } else {
+        Err("Locked: click Unlock and confirm with Windows Hello".into())
+    }
+}
+
+/// Windows Hello check. Returns whether access settings are now unlocked.
+#[tauri::command(async)]
+fn unlock_access(app: AppHandle) -> Result<bool, String> {
+    #[cfg(windows)]
+    let hwnd = app.get_webview_window("main").and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let hwnd: Option<isize> = None;
+    match hello::verify(hwnd, "Confirm it's you to change who can connect to this PC") {
+        Ok(true) => {
+            *app.state::<Shared>().unlocked_until.lock().unwrap() = Some(Instant::now() + UNLOCK_FOR);
+            log_line(&app, "access settings unlocked with Windows Hello for 5 minutes".into());
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command(async)]
+fn list_accounts(app: AppHandle) -> Result<Vec<AccountInfo>, String> {
+    require_unlock(&app)?;
+    Accounts::load(&identity::data_dir()).map(|a| a.list()).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn set_account(app: AppHandle, user: String, kind: String, secret: String) -> Result<Vec<AccountInfo>, String> {
+    require_unlock(&app)?;
+    let kind = if kind == "pin" { Kind::Pin } else { Kind::Password };
+    let mut a = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string())?;
+    a.set(&user, kind, &secret)?;
+    log_line(&app, format!("account {} saved", user.trim()));
+    Ok(a.list())
+}
+
+#[tauri::command(async)]
+fn remove_account(app: AppHandle, user: String) -> Result<Vec<AccountInfo>, String> {
+    require_unlock(&app)?;
+    let mut a = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string())?;
+    a.remove(&user)?;
+    log_line(&app, format!("account {} removed", user.trim()));
+    Ok(a.list())
+}
+
+#[tauri::command(async)]
+fn save_access(app: AppHandle, allow_requests: bool, allow_accounts: bool) -> Result<(), String> {
+    require_unlock(&app)?;
+    let next = {
+        let mut s = app.state::<Shared>().settings.lock().unwrap().clone();
+        s.allow_requests = allow_requests;
+        s.allow_accounts = allow_accounts;
+        s
+    };
+    next.save(&identity::data_dir()).map_err(|e| format!("could not save settings: {e}"))?;
+    *app.state::<Shared>().settings.lock().unwrap() = next;
+    log_line(&app, "access settings saved; restarting".into());
+    stop_engine(&app);
+    start_engine(&app);
     Ok(())
 }

@@ -48,3 +48,8 @@ li > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis;
 .seg { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px; margin-top: 8px; }
 .seg button { background: transparent; color: var(--text); border: 1px solid var(--line); padding: 7px 4px; }
 .seg button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+.pcid { font-size: 26px; font-weight: 600; letter-spacing: 1px; font-variant-numeric: tabular-nums; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; z-index: 10; padding: 16px; }
+.modal[hidden] { display: none; }
+.dialog { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; max-width: 420px; width: 100%; box-shadow: 0 10px 40px rgba(0,0,0,.35); }
+input[type=password] { width: 100%; min-width: 0; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }

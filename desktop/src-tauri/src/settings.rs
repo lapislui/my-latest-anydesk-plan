@@ -33,6 +33,10 @@ pub struct Settings {
     pub codec: String,
     /// Let the phone act as an Xbox controller (needs the ViGEmBus driver).
     pub gamepad: bool,
+    /// Allow "connect by ID" requests that someone accepts on this PC.
+    pub allow_requests: bool,
+    /// Allow logins with an account's PIN or password (unattended access).
+    pub allow_accounts: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +58,8 @@ impl Default for Settings {
             allow_internet: true,
             codec: c.codec.name().into(),
             gamepad: true,
+            allow_requests: true,
+            allow_accounts: true,
         }
     }
 }
@@ -103,6 +109,8 @@ impl Settings {
             (!self.allow_tailscale, "--no-tailscale"),
             (!self.allow_internet, "--no-internet"),
             (!self.gamepad, "--no-gamepad"),
+            (!self.allow_requests, "--no-requests"),
+            (!self.allow_accounts, "--no-accounts"),
         ] {
             if off {
                 args.push(flag.into());

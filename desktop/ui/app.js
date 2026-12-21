@@ -71,6 +71,9 @@ function renderStatus(s) {
     sel.value = Math.min(keep, count - 1);
   }
 
+  $("pc-id").textContent = s.pc_id || "…";
+  renderRequest(s.request);
+
   $("error").hidden = !s.error;
   $("error").textContent = s.error || "";
 
@@ -244,6 +247,102 @@ document.querySelectorAll("#mode button").forEach((b) => {
     }
   };
 });
+
+let requestShownAt = 0;
+let requestId = null;
+function renderRequest(r) {
+  $("request").hidden = !r;
+  if (!r) {
+    requestId = null;
+    return;
+  }
+  if (requestId !== r.id) {
+    requestId = r.id;
+    requestShownAt = Date.now();
+    $("req-remember").checked = false;
+  }
+  $("req-name").textContent = r.name;
+  $("req-peer").textContent = r.peer;
+  $("req-code").textContent = r.code;
+}
+setInterval(() => {
+  if (requestId === null) return;
+  const left = Math.max(0, 30 - Math.round((Date.now() - requestShownAt) / 1000));
+  $("req-left").textContent = `${left} s`;
+}, 500);
+$("req-accept").onclick = () => invoke("answer_request", { id: requestId, accept: true, remember: $("req-remember").checked });
+$("req-decline").onclick = () => invoke("answer_request", { id: requestId, accept: false, remember: false });
+$("copy-id").onclick = () => navigator.clipboard.writeText(($("pc-id").textContent || "").replace(/ /g, ""));
+
+function renderAccounts(list) {
+  const ul = $("accounts");
+  ul.innerHTML = "";
+  list.forEach((a) => {
+    const li = document.createElement("li");
+    const span = document.createElement("span");
+    span.textContent = `${a.user}  ·  ${a.kind === "pin" ? "6-digit PIN" : "password"}`;
+    const rm = document.createElement("button");
+    rm.className = "secondary small";
+    rm.textContent = "Remove";
+    rm.onclick = async () => {
+      if (!confirm(`Remove account ${a.user}? Devices already logged in with it stay listed under Paired devices.`)) return;
+      try { renderAccounts(await invoke("remove_account", { user: a.user })); } catch (e) { lockAccess(String(e)); }
+    };
+    li.append(span, rm);
+    ul.append(li);
+  });
+  $("no-accounts").hidden = list.length > 0;
+}
+
+function lockAccess(msg) {
+  $("access").hidden = true;
+  $("unlock").hidden = false;
+  $("access-msg").textContent = msg || "Locked. Unlock to see or change accounts and access.";
+}
+
+$("unlock").onclick = async () => {
+  $("access-msg").textContent = "Waiting for Windows Hello…";
+  try {
+    const ok = await invoke("unlock_access");
+    if (!ok) return lockAccess("Windows Hello didn't confirm. Try again.");
+    renderAccounts(await invoke("list_accounts"));
+    $("allow-requests").checked = currentSettings.allow_requests;
+    $("allow-accounts").checked = currentSettings.allow_accounts;
+    $("access").hidden = false;
+    $("unlock").hidden = true;
+    $("access-msg").textContent = "Unlocked for 5 minutes.";
+    setTimeout(() => lockAccess(), 5 * 60 * 1000);
+  } catch (e) {
+    lockAccess(String(e));
+  }
+};
+
+$("save-access").onclick = async () => {
+  try {
+    await invoke("save_access", { allowRequests: $("allow-requests").checked, allowAccounts: $("allow-accounts").checked });
+    currentSettings.allow_requests = $("allow-requests").checked;
+    currentSettings.allow_accounts = $("allow-accounts").checked;
+    $("acc-msg").textContent = "Access saved.";
+  } catch (e) {
+    lockAccess(String(e));
+  }
+};
+
+$("acc-save").onclick = async () => {
+  const user = $("acc-user").value.trim();
+  const kind = $("acc-kind").value;
+  const secret = $("acc-secret").value;
+  if (secret !== $("acc-secret2").value) return ($("acc-msg").textContent = "The two entries don't match.");
+  if (kind === "pin" && !/^[0-9]{6}$/.test(secret)) return ($("acc-msg").textContent = "The PIN must be exactly 6 digits.");
+  try {
+    renderAccounts(await invoke("set_account", { user, kind, secret }));
+    $("acc-secret").value = "";
+    $("acc-secret2").value = "";
+    $("acc-msg").textContent = `Saved ${user}.`;
+  } catch (e) {
+    $("acc-msg").textContent = String(e);
+  }
+};
 
 $("pair").onclick = () => invoke("open_pairing");
 $("cancel-pair").onclick = () => invoke("close_pairing");
