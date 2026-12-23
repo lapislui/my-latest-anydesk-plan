@@ -22,6 +22,7 @@ pub mod protocol;
 pub mod reach;
 pub mod srp;
 pub mod tls;
+pub mod typing;
 pub mod vpn;
 
 pub use config::Config;

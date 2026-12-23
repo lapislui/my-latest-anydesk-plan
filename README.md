@@ -98,6 +98,6 @@ Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that fold
 
 TLS 1.3. Phone sends `RPH3` + kind (1 = token, 2 = pairing) + fields; host answers `RPH3` + status.
 
-Host → phone: `u32 len, u8 type, u64 host_time_us, payload`. Types: 0 video, 1 keyframe, 2 pong, 3 audio (`u32 rate, u8 channels, s16le PCM`, older hosts), 4 clipboard text, 5 host addresses, 6 Opus audio (`u32 rate, u8 channels, packet`), 7 stream info, 8 game library JSON, 9/10/11 file start/data/end, 12 file result, 13 notice.
+Host → phone: `u32 len, u8 type, u64 host_time_us, payload`. Types: 0 video, 1 keyframe, 2 pong, 3 audio (`u32 rate, u8 channels, s16le PCM`, older hosts), 4 clipboard text, 5 host addresses, 6 Opus audio (`u32 rate, u8 channels, packet`), 7 stream info, 8 game library JSON, 9/10/11 file start/data/end, 12 file result, 13 notice, 14 typing spot (`u16 top, u16 bottom` down the streamed monitor, only while the phone's keyboard is open).
 
-Phone → host: `u8 kind, u16 len, payload`. Kinds: 1 ping, 2 mouse move, 3 mouse position, 4 button, 5 scroll, 6 key (Windows VK), 7 text, 8 clipboard, 9 gamepad, 10 library request, 11 start game, 12/13/14 file start/data/end, 15 monitor, 16 file cancel. Details in `host/src/protocol.rs` and `docs/ai-studio-prompt.md`.
+Phone → host: `u8 kind, u16 len, payload`. Kinds: 1 ping, 2 mouse move, 3 mouse position, 4 button, 5 scroll, 6 key (Windows VK), 7 text, 8 clipboard, 9 gamepad, 10 library request, 11 start game, 12/13/14 file start/data/end, 15 monitor, 16 file cancel, 17 phone keyboard open/closed. Details in `host/src/protocol.rs` and `docs/ai-studio-prompt.md`.
