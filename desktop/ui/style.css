@@ -80,6 +80,7 @@ h3.section input { width: 200px; }
 .tile p { margin: 0; line-height: 1.4; }
 .tile .small-text { font-size: 12.5px; opacity: .92; }
 .tile .small-text:empty { display: none; }
+#reach-vpn { white-space: pre-line; }
 .tile-actions { margin-top: auto; display: flex; gap: 8px; flex-wrap: wrap; }
 .tile-link { margin-top: auto; align-self: flex-end; color: inherit; }
 .t-net { background: linear-gradient(135deg, #0f766e, #1e3a8a); }

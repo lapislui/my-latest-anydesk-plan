@@ -48,8 +48,8 @@ struct Status {
     mbps: Option<f64>,
     pairing: Option<Pairing>,
     error: Option<String>,
-    /// Tailscale address (IP:port) when Tailscale runs on this PC.
-    tailscale: Option<String>,
+    /// The VPNs running on this PC, with its address on each.
+    vpns: Vec<VpnRow>,
     /// Internet address (IP:port) when the router forwards the port.
     internet: Option<String>,
     /// One-line description of the router port state.
@@ -66,6 +66,15 @@ struct Status {
     code: Option<String>,
     /// A connection request waiting for Accept / Decline.
     request: Option<Request>,
+}
+
+#[derive(Serialize, Clone)]
+struct VpnRow {
+    name: &'static str,
+    /// IP:port.
+    address: String,
+    /// A phone can join this VPN.
+    phone: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -311,8 +320,8 @@ fn on_event(app: &AppHandle, event: Event) {
             log_line(app, "pairing open: scan the QR code with the phone app".into());
             update(app, |s| s.pairing = Some(Pairing { link, qr_svg, expires_at_ms }));
         }
-        Event::Reach { tailscale, internet, router } => update(app, |s| {
-            s.tailscale = tailscale;
+        Event::Reach { vpns, internet, router } => update(app, |s| {
+            s.vpns = vpns.into_iter().map(|v| VpnRow { name: v.name, address: v.address, phone: v.phone }).collect();
             s.internet = internet;
             s.router = Some(router);
         }),

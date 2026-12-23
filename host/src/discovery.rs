@@ -12,11 +12,12 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::reach;
+use crate::vpn::Vpn;
 use crate::Log;
 
 pub const ASK: &[u8] = b"RPHD1?";
@@ -54,13 +55,16 @@ pub fn answer(question: &[u8], id: &str, name: &str, port: u16, fp: &str) -> Opt
     Some(format!("{ANSWER}\nid={id}\nname={name}\nport={port}\nfp={fp}\n"))
 }
 
+/// The VPNs whose devices may ask, kept up to date by the engine.
+pub type SharedVpns = Arc<Mutex<Vec<Vpn>>>;
+
 pub struct Responder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Responder {
-    pub fn start(port: u16, id: String, name: String, fp: String, log: Log) -> Option<Responder> {
+    pub fn start(port: u16, id: String, name: String, fp: String, vpns: SharedVpns, log: Log) -> Option<Responder> {
         let sock = match UdpSocket::bind(("0.0.0.0", port)) {
             Ok(s) => s,
             Err(e) => {
@@ -77,7 +81,7 @@ impl Responder {
                 let mut buf = [0u8; 64];
                 while !flag.load(Ordering::Relaxed) {
                     let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-                    if !allowed(from) {
+                    if !allowed(from, &vpns.lock().unwrap()) {
                         continue;
                     }
                     if let Some(reply) = answer(&buf[..n], &id, &name, port, &fp) {
@@ -90,9 +94,9 @@ impl Responder {
     }
 }
 
-/// Only home-network and Tailscale devices may ask (the firewall also limits this).
-fn allowed(from: SocketAddr) -> bool {
-    reach::is_private(from.ip()) || from.ip().is_loopback()
+/// Only home-network and VPN devices may ask (the firewall also limits this).
+fn allowed(from: SocketAddr, vpns: &[Vpn]) -> bool {
+    reach::is_private(from.ip()) || vpns.iter().any(|v| v.contains(from.ip()))
 }
 
 impl Drop for Responder {
@@ -125,11 +129,21 @@ mod tests {
     }
 
     #[test]
+    fn strangers_get_no_answer() {
+        let radmin = Vpn { name: "Radmin VPN", phone: false, ip: "26.10.20.30".parse().unwrap(), prefix: 8, adapter: String::new() };
+        let from = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(allowed(from("192.168.1.3:5000"), &[]));
+        assert!(!allowed(from("26.1.1.1:5000"), &[]));
+        assert!(allowed(from("26.1.1.1:5000"), &[radmin.clone()]));
+        assert!(!allowed(from("49.36.1.1:5000"), &[radmin]));
+    }
+
+    #[test]
     fn answers_over_udp() {
         let log: Log = Arc::new(|_| {});
         let fp = "12".repeat(32);
         let id = pc_id(&fp);
-        let r = Responder::start(47931, id.clone(), "PC".into(), fp.clone(), log).unwrap();
+        let r = Responder::start(47931, id.clone(), "PC".into(), fp.clone(), SharedVpns::default(), log).unwrap();
         let c = UdpSocket::bind("127.0.0.1:0").unwrap();
         c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         c.send_to(format!("RPHD1?{id}").as_bytes(), "127.0.0.1:47931").unwrap();

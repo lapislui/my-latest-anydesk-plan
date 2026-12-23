@@ -25,7 +25,8 @@
 //!     type 4 clipboard text from the PC (UTF-8)
 //!     type 5 host addresses, sent once right after the reply: UTF-8 lines "key=value\n" with
 //!            lan=<IP:port>, routes=<letters l,t,i of the allowed routes> and id=<9-digit PC ID> always,
-//!            ts=<Tailscale IP:port> and wan=<internet IP:port> when available
+//!            ts=<VPN IP:port> (Tailscale, else ZeroTier) and wan=<internet IP:port> when available,
+//!            and one vpn=<IP:port> <VPN name> line for every VPN a phone can use
 //!     type 7 stream info, sent right before the first frame of every (re)started stream:
 //!            UTF-8 lines codec=<h264|hevc>, display=<index>, displays=<count>,
 //!            gamepad=<ready|missing|off>. A codec change means: recreate the video decoder.
@@ -178,10 +179,15 @@ pub fn audio_payload(sample_rate: u32, channels: u8, pcm_le: &[u8]) -> Vec<u8> {
     p
 }
 
-pub fn host_info(lan: &str, tailscale: Option<&str>, internet: Option<&str>, routes: &str, id: &str) -> Vec<u8> {
+/// `vpns` are (address, VPN name), best first. The first also goes out as `ts`, the only VPN
+/// address phone apps before v6 know.
+pub fn host_info(lan: &str, vpns: &[(String, &str)], internet: Option<&str>, routes: &str, id: &str) -> Vec<u8> {
     let mut s = format!("lan={lan}\nroutes={routes}\nid={id}\n");
-    if let Some(t) = tailscale {
-        s.push_str(&format!("ts={t}\n"));
+    if let Some((address, _)) = vpns.first() {
+        s.push_str(&format!("ts={address}\n"));
+    }
+    for (address, name) in vpns {
+        s.push_str(&format!("vpn={address} {name}\n"));
     }
     if let Some(w) = internet {
         s.push_str(&format!("wan={w}\n"));
@@ -326,6 +332,10 @@ mod tests {
     fn reply_and_audio_layout() {
         assert_eq!(reply(STATUS_BAD_CODE), b"RPH3\x03".to_vec());
         assert_eq!(audio_payload(48000, 2, &[1, 2]), vec![0, 0, 0xbb, 0x80, 2, 1, 2]);
-        assert_eq!(host_info("192.168.1.6:47900", Some("100.80.1.2:47900"), None, "lt", "123456789"), b"lan=192.168.1.6:47900\nroutes=lt\nid=123456789\nts=100.80.1.2:47900\n".to_vec());
+        let vpns = [("100.80.1.2:47900".to_string(), "Tailscale"), ("10.147.17.5:47900".to_string(), "ZeroTier")];
+        assert_eq!(
+            String::from_utf8(host_info("192.168.1.6:47900", &vpns, None, "lt", "123456789")).unwrap(),
+            "lan=192.168.1.6:47900\nroutes=lt\nid=123456789\nts=100.80.1.2:47900\nvpn=100.80.1.2:47900 Tailscale\nvpn=10.147.17.5:47900 ZeroTier\n"
+        );
     }
 }

@@ -7,6 +7,18 @@ let pairingExpiresAt = 0;
 let currentSettings = null;
 let lastStatus = null;
 
+function vpnText(allow, vpns) {
+  if (allow.allow_vpn === false) return "VPN: off (not the chosen connection mode).";
+  if (!vpns.length) {
+    return "VPN: none running on this PC. Install Tailscale or ZeroTier here and on the phone to connect from anywhere.";
+  }
+  return vpns
+    .map((v) => v.phone
+      ? `${v.name}: ready at ${v.address}. Works from anywhere when ${v.name} is on in the phone.`
+      : `${v.name}: found at ${v.address}. Windows PCs only, it has no Android app, so your phone can't use it.`)
+    .join("\n");
+}
+
 function renderStatus(s) {
   lastStatus = s;
   $("dot").className = "dot " + s.state;
@@ -30,11 +42,7 @@ function renderStatus(s) {
 
   const allow = currentSettings || {};
   renderMode();
-  $("reach-ts").textContent = allow.allow_tailscale === false
-    ? "Tailscale: off (not the chosen connection mode)."
-    : s.tailscale
-      ? `Tailscale: ready at ${s.tailscale}. Works from anywhere when Tailscale is on in the phone.`
-      : "Tailscale: not running on this PC. Install and sign in to Tailscale to connect from anywhere.";
+  $("reach-vpn").textContent = vpnText(allow, s.vpns || []);
   $("reach-router").textContent = allow.allow_internet === false
     ? "Internet (router port): off (not the chosen connection mode)."
     : s.router
@@ -247,7 +255,7 @@ $("settings").addEventListener("submit", async (e) => {
     clipboard: f.elements.clipboard.checked,
     start_with_windows: f.elements.start_with_windows.checked,
     allow_lan: currentSettings.allow_lan,
-    allow_tailscale: currentSettings.allow_tailscale,
+    allow_vpn: currentSettings.allow_vpn,
     allow_internet: currentSettings.allow_internet,
     codec: f.elements.codec.value,
     gamepad: f.elements.gamepad.checked,
@@ -302,7 +310,7 @@ $("pad-install").onclick = () => invoke("install_gamepad_driver");
 $("pad-recheck").onclick = () => invoke("restart_engine");
 
 function modeCode(s) {
-  return (s.allow_lan ? "l" : "") + (s.allow_tailscale ? "t" : "") + (s.allow_internet ? "i" : "");
+  return (s.allow_lan ? "l" : "") + (s.allow_vpn ? "t" : "") + (s.allow_internet ? "i" : "");
 }
 
 function renderMode() {
@@ -317,7 +325,7 @@ document.querySelectorAll("#mode button").forEach((b) => {
   b.onclick = async () => {
     if (!currentSettings) return;
     const m = b.dataset.mode;
-    const next = { ...currentSettings, allow_lan: m.includes("l"), allow_tailscale: m.includes("t"), allow_internet: m.includes("i") };
+    const next = { ...currentSettings, allow_lan: m.includes("l"), allow_vpn: m.includes("t"), allow_internet: m.includes("i") };
     $("mode-msg").textContent = "Switching…";
     try {
       await invoke("save_settings", { settings: next });
@@ -326,7 +334,9 @@ document.querySelectorAll("#mode button").forEach((b) => {
       if (lastStatus) renderStatus(lastStatus);
       $("mode-msg").textContent = m === "lti"
         ? "Phones may connect any way. Pick the same mode on the phone."
-        : `Only ${b.textContent} is open now. Pick the same mode on the phone.`;
+        : m === "t"
+          ? "Only VPN is open now. Pick VPN on the phone too (an older phone app calls it Tailscale)."
+          : `Only ${b.textContent} is open now. Pick the same mode on the phone.`;
     } catch (err) {
       $("mode-msg").textContent = String(err);
     }

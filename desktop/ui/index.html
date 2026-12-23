@@ -86,13 +86,13 @@
           <p>Only the way you pick is open. The firewall refuses the others.</p>
           <div class="seg" id="mode">
             <button type="button" data-mode="l">Home Wi-Fi</button>
-            <button type="button" data-mode="t">Tailscale</button>
+            <button type="button" data-mode="t">VPN</button>
             <button type="button" data-mode="i">Internet</button>
             <button type="button" data-mode="lti">All</button>
           </div>
           <p class="small-text" id="mode-msg"></p>
           <p class="small-text" id="reach-lan"></p>
-          <p class="small-text" id="reach-ts"></p>
+          <p class="small-text" id="reach-vpn"></p>
           <p class="small-text" id="reach-router"></p>
         </article>
 
@@ -243,7 +243,7 @@
         <button class="icon" id="cancel-pair" title="Cancel">✕</button>
       </div>
       <div id="pairing">
-        <p class="sub">In the phone app tap <b>Pair with PC</b> and scan this code. It works once and expires in <span id="countdown">5:00</span>. Pair at home on the same Wi-Fi: home Wi-Fi is let in while this code shows, in every connection mode. In Tailscale mode, start Tailscale on this PC first so the code carries its Tailscale address.</p>
+        <p class="sub">In the phone app tap <b>Pair with PC</b> and scan this code. It works once and expires in <span id="countdown">5:00</span>. Pair at home on the same Wi-Fi: home Wi-Fi is let in while this code shows, in every connection mode. In VPN mode, start Tailscale or ZeroTier on this PC first so the code carries its address.</p>
         <div id="qr"></div>
         <details>
           <summary>Can't scan? Use the link</summary>
