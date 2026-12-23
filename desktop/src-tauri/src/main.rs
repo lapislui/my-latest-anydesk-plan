@@ -84,6 +84,8 @@ struct GameRow {
     id: String,
     name: String,
     source: String,
+    /// Wide cover picture URL, or "".
+    art: String,
 }
 
 struct Shared {
@@ -518,7 +520,7 @@ fn open_external(target: &str) -> Result<(), String> {
 fn list_games() -> Vec<GameRow> {
     library::scan(&identity::data_dir())
         .into_iter()
-        .map(|g| GameRow { id: g.id, name: g.name, source: g.source.to_string() })
+        .map(|g| GameRow { id: g.id, name: g.name, source: g.source.to_string(), art: g.art2 })
         .collect()
 }
 
