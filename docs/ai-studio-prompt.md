@@ -18,7 +18,7 @@ SCREENS
    Colors: background #141517, address box #3A3B3F, cards and sheets #2A2B2F, dividers #3A3C41, text #FFFFFF,
    secondary text #9B9FA8, accent #14B8A6, light accent text #5EEAD4, warning #F59E0B, good #22C55E.
    Side margins 16 dp. Every icon button has a 48 dp touch area and a contentDescription. The whole page scrolls as one
-   (a LazyVerticalGrid whose header holds parts a to d), except the top bar and address box, which stay.
+   (a LazyVerticalGrid whose header holds parts c and d); the top bar and address box (a and b) stay fixed above it.
    Draw behind the system bars and pad with WindowInsets.safeDrawing on this screen (this does not apply to the
    stream screen).
 
