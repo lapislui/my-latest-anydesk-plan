@@ -461,7 +461,7 @@ round menu of 5 tiles, like AnyDesk's session menu.
 
 Floating button:
 - 44 dp circle with the app's logo, semi-transparent dark background. It sits on the left or right screen edge
-  (8 dp in, inside the display cutout). Default: right edge, vertical middle. Dragging moves it; on release it
+  (14 dp in, inside the display cutout, so the menu tiles fit fully on screen). Default: right edge, vertical middle. Dragging moves it; on release it
   snaps to the nearer of the two edges. Save the side and height.
 - 3 seconds after the last use it fades to 35% opacity; touching it brings it back to 100%.
 - It is drawn above everything else, and a touch on it is never sent to the PC.
