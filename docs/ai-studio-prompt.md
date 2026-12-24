@@ -1,11 +1,14 @@
-Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It connects to my Windows PCs like a remote desktop app: by scanning a QR code, or by typing the PC's 9-digit ID and then either asking someone at the PC to accept, or logging in with an account's 6-digit PIN or password. It connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through a VPN (Tailscale or ZeroTier, separate apps the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency (H.264 or H.265), plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, shares the clipboard both ways, turns the phone into an Xbox-style game controller (on-screen or a Bluetooth controller paired to the phone), shows the PC's installed games and starts them, sends files both ways, and switches between the PC's monitors.
+Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It connects to my Windows PCs like a remote desktop app: by scanning a QR code, or by typing the PC's 9-digit ID and then either asking someone at the PC to accept, or logging in with an account's 6-digit PIN or password. It connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through a VPN (Tailscale or ZeroTier, separate apps the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency (H.264 or H.265), plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, shares the clipboard both ways, turns the phone into an Xbox-style game controller (on-screen or a Bluetooth controller paired to the phone), shows the PC's installed games and starts them, sends files both ways, and switches between the PC's monitors. It zooms the PC picture with a pinch, shows a circle for every touch and gesture, and appears as a media player in the phone's notifications (like YouTube or Spotify), so earbuds, a watch and the lock screen control what plays on the PC.
 
-Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET, ACCESS_NETWORK_STATE (needed to read the Wi-Fi and VPN state; Android asks nothing for it) and VIBRATE only (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
+Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET, ACCESS_NETWORK_STATE (needed to read the Wi-Fi and VPN state), VIBRATE, WAKE_LOCK, FOREGROUND_SERVICE and FOREGROUND_SERVICE_MEDIA_PLAYBACK only; Android asks the user nothing for any of these (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
 
 The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4 and the ID,
-request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 and kind 17 added after that; older PC apps simply ignore kind 17). The home screen gets the new layout described under
+request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 kind 17, and then message types 15 to 17 and kinds 18 to 20 added after that; older PC apps simply ignore the new kinds). The home screen gets the new layout described under
 SCREENS; if a picture of it is attached, match that picture. Keep the app's own logo, fonts and teal accent everywhere, and leave the stream
 screen as it is described here. The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
+
+If you are updating an existing version of this app: keep everything that already works. Go through MUST STILL WORK at
+the end of this text before you finish, because pinch zoom and the touch circles were lost in an earlier update.
 
 ==================================================
 SCREENS
@@ -157,13 +160,16 @@ SCREENS
    - Show gamepad when a stream starts: off by default.
    - Gamepad opacity: slider 20% to 100%, default 60%.
    - Vibrate on gamepad buttons: on by default.
+   - Keep playing when the phone is locked: on by default (see MEDIA CONTROLS).
 
 3. Stream screen:
    - Landscape (sensorLandscape), full-screen immersive (hide status and navigation bars), keep the screen on.
    - Video in an Android SurfaceView. Put the SurfaceView inside a custom FrameLayout subclass named
-     RemoteInputView (see INPUT) and show it with AndroidView. Do NOT use TextureView, ExoPlayer, Media3,
+     RemoteInputView (see INPUT) and show it with AndroidView. On top of the SurfaceView, in the same FrameLayout, sits
+     the TouchFeedbackView (see TOUCH CIRCLES). Do NOT use TextureView, ExoPlayer, Media3,
      VideoView or WebView.
-   - Center the video and letterbox it to its aspect ratio (16:9 video on a 20:9 screen must not stretch).
+   - Center the video and letterbox it to its aspect ratio (16:9 video on a 20:9 screen must not stretch). A pinch zooms
+     in (see ZOOM), which also fills the black bars at the sides.
    - One small floating button opens all controls (see SESSION MENU). There is no toolbar.
    - While a file transfer runs, a small bar at the bottom-center shows "Sending <name> 45%" or
      "Receiving <name> 45%" with a Cancel (×) button (see FILES).
@@ -176,7 +182,9 @@ SCREENS
      AudioTrack, then try a normal connect (hello kind 1 with the saved token; never pair again) right away,
      then every 2 seconds, for up to 60 seconds. On success resume streaming (new decoder from the next
      keyframe). Only if status 1, 2, 3 or 4 comes back, or 60 seconds pass, or the user taps Cancel, show the
-     error dialog. Also reconnect the same way when the app returns to the foreground.
+     error dialog. If the app returns to the foreground without a live connection, reconnect the same way.
+   - Leaving the stream screen without Disconnect (Home button, another app, screen off) does not end the connection:
+     see MEDIA CONTROLS, part D.
 
 ==================================================
 PAIRING LINK (what the QR code contains)
@@ -401,6 +409,13 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
   message (the path where the PC saved it, or the reason it failed).
 - type 13 = notice: UTF-8 text to show as a short Toast (e.g. "Starting Dota 2").
 - type 14 = typing spot: u16 top, u16 bottom (see KEEP THE TYPING SPOT VISIBLE ABOVE THE KEYBOARD).
+- type 15 = now playing on the PC: a UTF-8 JSON object, sent once shortly after connecting and again on every change
+  (see MEDIA CONTROLS): {"state":"playing","title":"…","artist":"…","album":"…","position":61000,"duration":215000,
+  "next":true,"previous":true,"seek":true,"art":3}. state is playing, paused or none (nothing is open that plays
+  media). Times are milliseconds; duration 0 = unknown (a live stream). art is the number of the cover, 0 = none.
+- type 16 = cover picture: u32 number (the "art" above; it arrives before the type 15 that uses it), then the bytes
+  of a JPEG or PNG file.
+- type 17 = mouse pointer: u16 x, u16 y, each 0..65535 across the PC picture. Comes only while zoomed in (kind 18).
 
 ==================================================
 MESSAGES TO THE PC (inside TLS)
@@ -427,6 +442,9 @@ Every message: u8 kind, u16 payloadLength, then the payload.
 | 15   | monitor        | u8 monitor index to stream (0 = first)                                  |
 | 16   | file cancel    | u32 fileId: stop a transfer in either direction                          |
 | 17   | phone keyboard | u8 open: 1 the on-screen keyboard is open, 0 it closed                  |
+| 18   | zoomed         | u8 on: 1 the picture is zoomed in (the PC then sends type 17), 0 it is not any more |
+| 19   | media          | u8 command: 1 play, 2 pause, 3 play/pause, 4 next, 5 previous (1 byte); 6 seek, then u64 milliseconds (9 bytes) |
+| 20   | video          | u8 on: 0 the PC stops sending video (sound and everything else go on), 1 video starts again with a type 7 and a keyframe |
 
 Example: a ping is 11 bytes: 01 00 08 then the 8-byte time. A left click is two messages: 04 00 02 01 01 and 04 00 02 01 00.
 
@@ -441,26 +459,64 @@ INPUT
 
 RemoteInputView (the FrameLayout holding the SurfaceView) handles all touch, keyboard and mouse input in
 plain Android View code (override onTouchEvent, onCreateInputConnection, onCapturedPointerEvent,
-onGenericMotionEvent). It knows the rectangle where the video is drawn (after letterboxing).
+onGenericMotionEvent). It knows the rectangle where the video is drawn right now (after letterboxing, zoom and the
+keyboard shift; see ZOOM).
+
+It must receive every finger:
+- onTouchEvent returns true for every event, and calls parent.requestDisallowInterceptTouchEvent(true) on ACTION_DOWN.
+- Handle ACTION_DOWN, ACTION_POINTER_DOWN, ACTION_MOVE, ACTION_POINTER_UP, ACTION_UP and ACTION_CANCEL, and follow the
+  fingers by pointer id, not by index.
+- No Compose element that covers the whole stream screen may use pointerInput, clickable or a gesture detector while
+  the session menu, the Games overlay and dialogs are closed: it would swallow the touches, and with them the second
+  finger. The "tap outside closes the menu" layer exists only while the menu is open.
+
+One gesture at a time. From the first finger down until the last finger is up, exactly one of these runs, and once it
+is chosen it never changes into another one (slop = 8 dp):
+- one finger: tap, long press, move or drag, as described for the two modes below.
+- two fingers: a second finger landed before the one-finger gesture was chosen (or during a plain Trackpad move, which
+  then stops). Decide between zoom and scroll with exactly this function, on every move until it returns a value:
+
+enum class TwoFinger { ZOOM, SCROLL }
+
+/** spanChange: how much the distance between the fingers changed since both were down.
+ *  moved: how far the point between them moved since then. All in px. */
+fun twoFinger(spanChange: Float, moved: Float, slop: Float): TwoFinger? = when {
+    kotlin.math.abs(spanChange) > slop && kotlin.math.abs(spanChange) > moved -> TwoFinger.ZOOM
+    moved > slop -> TwoFinger.SCROLL
+    else -> null
+}
+
+  ZOOM: see ZOOM. SCROLL: vertical = round(finger movement down in pixels * 2), horizontal = round(finger movement left
+  in pixels * 2), so content follows the fingers like on a phone. Send kind 5 for every move event. No mouse move, no
+  mouse button and no zoom while scrolling.
+  Both fingers up within 250 ms without a decision = two-finger tap: right click.
+- three fingers: a third finger landed before zoom or scroll was decided: moves the zoomed picture (see ZOOM). Nothing is
+  sent to the PC.
+- When a finger lifts in a two- or three-finger gesture, ignore the remaining fingers until all are up, so the pointer
+  never jumps.
+- Don't use ScaleGestureDetector: its large minimum finger distance makes small pinches fail.
 
 Trackpad mode (default). The phone screen is a laptop touchpad:
-- One finger moves: send kind 2 with dx, dy = finger movement in pixels times the trackpad speed setting.
+- One finger moves: send kind 2 with dx, dy = finger movement in pixels times the trackpad speed setting, divided by
+  the current zoom (so a zoomed picture gives finer control).
   Keep the fractional remainder for the next event. Clamp each value to -32768..32767.
 - One-finger tap (finger down less than 200 ms and moved less than 10 dp): left click.
 - Tap, then touch again within 300 ms and move: drag. Send left button down when the second touch starts
   moving, moves while dragging, left button up when the finger lifts.
-- Two-finger tap (both fingers down less than 250 ms, little movement): right click.
 - Long press, one finger, 600 ms without moving: right click (vibrate briefly).
-- Two-finger drag: scroll. vertical = round(finger movement down in pixels * 2), horizontal =
-  round(finger movement left in pixels * 2), so content follows the fingers like on a phone. Send kind 5
-  for every move event, no mouse move while scrolling.
+- Two-finger tap, scroll and zoom as above.
 
 Direct-touch mode. The phone screen maps onto the PC screen:
-- Finger down inside the video rectangle: send kind 3 with x = (touchX - videoLeft) / videoWidth * 65535 and
-  y = (touchY - videoTop) / videoHeight * 65535 (clamped to 0..65535), then left button down.
-- Move: kind 3 with the new position. Lift: left button up.
-- Touches outside the video rectangle are ignored. Long press = right click at that point. Two-finger drag
-  scrolls like trackpad mode.
+- A position on the PC = kind 3 with x = (touchX - videoLeft) / videoWidth * 65535 and
+  y = (touchY - videoTop) / videoHeight * 65535 (clamped to 0..65535), with the rectangle on screen right now.
+- Finger down inside the video rectangle: send kind 3 with that position, but do NOT press the button yet, because a second finger
+  may follow for a zoom or scroll. Then:
+  - finger lifts within 600 ms without moving more than the slop: left button down, left button up (a click);
+  - finger moves more than the slop: left button down (still at the first position), then kind 3 for every move, and left button
+    up when it lifts (a drag);
+  - 600 ms without moving: right click at that point (vibrate briefly), and nothing when it lifts.
+- Touches outside the video rectangle are ignored for clicks and drags, but count for zoom and scroll.
+- Two fingers: two-finger tap = right click at the first finger's point; scroll and zoom as above.
 
 On-screen keyboard (session menu "Keyboard"):
 - RemoteInputView returns true from onCheckIsTextEditor and is focusable in touch mode. "Keyboard" calls
@@ -534,35 +590,110 @@ Messages:
   touch the height of the last tap on the picture, in Trackpad mode 65535 for both (the bottom of the picture).
 
 Moving the picture:
-- visibleBottom = screen height - keyboard height - key row height.
-- Compute the shift with exactly this function, again whenever type 14 arrives or the keyboard height changes:
+- visibleBottom = screen height - keyboard height - key row height (the full screen height while the keyboard is closed).
+- Whenever type 14 arrives or the keyboard height changes, compute the picture's new top with followAxis from ZOOM:
+  top = followAxis(top, pictureHeight, screenHeight, visibleBottom, spotTop / 65535f, spotBottom / 65535f, margin,
+  center = true), with margin = 24 dp in px. Because it keeps the current place while the spot is still seen, the
+  picture doesn't jump on every letter.
+- Animate the move over 120 ms. The session button, stats and all overlays stay where they are.
+- When the keyboard closes, animate to placeAxis(top, pictureHeight, screenHeight, screenHeight).
+- In Direct touch, never move the picture while a finger is down; do it when the finger lifts. In Trackpad mode
+  move it right away, so the picture follows the pointer.
 
-/** How far to move the picture (0 or negative = up), in px. */
-fun pictureShift(
-    videoTop: Float, videoHeight: Float, visibleBottom: Float,
-    spotTop: Int, spotBottom: Int, current: Float, margin: Float,
-): Float {
-    val lowest = visibleBottom - (videoTop + videoHeight)
-    if (lowest >= 0f) return 0f // the whole picture fits above the keyboard
-    val top = videoTop + spotTop / 65535f * videoHeight
-    val bottom = videoTop + spotBottom / 65535f * videoHeight
-    val seen = top + current >= margin && bottom + current <= visibleBottom - margin
-    val wanted = if (seen) current else visibleBottom / 2f - (top + bottom) / 2f
-    return wanted.coerceIn(lowest, 0f)
+==================================================
+ZOOM (pinch the PC picture)
+==================================================
+
+A pinch makes the picture itself bigger on the phone, in both touch modes. Nothing is zoomed on the PC, so never
+send Ctrl + scroll for it. The zoom goes from 1 (the whole PC screen) to 5.
+
+State: zoom, and left and top = where the picture's top-left corner is on screen, in px. fitLeft, fitTop, fitWidth and
+fitHeight are the letterboxed picture at zoom 1; pictureWidth = fitWidth * zoom, pictureHeight = fitHeight * zoom.
+The video rectangle used everywhere else is (left, top, pictureWidth, pictureHeight).
+
+Use exactly these functions, for x (screen width) and y (screen height) separately:
+
+/** Keeps the picture on screen: centered when it is smaller than the screen, without gaps when it is bigger.
+ *  full = screen size, visible = the part not covered by the keyboard. */
+fun placeAxis(pos: Float, size: Float, full: Float, visible: Float): Float {
+    val start = maxOf(0f, (full - size) / 2f)
+    return pos.coerceIn(minOf(start, visible - size), start)
 }
 
-  margin = 24 dp in px. Because it keeps the current shift while the spot is still seen, the picture doesn't
-  jump on every letter.
-- Unit test (videoTop 0, videoHeight 1080, visibleBottom 400, margin 60):
-  spot 60680..61894, current 0 → -680 (a chat box at the bottom ends up right above the keys);
-  spot 30000..31000, current 0 → about -302.6; spot 1000..2000, current 0 → 0;
-  spot 60680..61894, current -680 → -680; and with visibleBottom 1080, current -680 → 0.
-- Apply it as translationY on the SurfaceView only, animated over 120 ms. The session button, stats and all
-  overlays stay where they are.
-- When the keyboard closes, animate the shift back to 0.
-- Direct touch must use the moved picture: videoTop in the INPUT formulas = the normal videoTop + the shift on
-  screen right now. In Direct touch, never move the picture while a finger is down; apply the new shift when the
-  finger lifts. In Trackpad mode move it right away, so the picture follows the pointer.
+/** New position while pinching: the point under the fingers stays under the fingers. ratio = new zoom / old zoom. */
+fun zoomAxis(pos: Float, fingersBefore: Float, fingersNow: Float, ratio: Float): Float =
+    fingersNow - (fingersBefore - pos) * ratio
+
+/** Moves the picture only when the spot (from..to, 0..1 along the picture) is not visible. */
+fun followAxis(
+    pos: Float, size: Float, full: Float, visible: Float,
+    from: Float, to: Float, margin: Float, center: Boolean,
+): Float {
+    val start = pos + from * size
+    val end = pos + to * size
+    val wanted = when {
+        start >= margin && end <= visible - margin -> pos
+        center -> visible / 2f - (from + to) / 2f * size
+        start < margin -> margin - from * size
+        else -> visible - margin - to * size
+    }
+    return placeAxis(wanted, size, full, visible)
+}
+
+- On every move of a ZOOM gesture: newZoom = (zoom * span now / span at the previous event) limited to 1..5, ratio = newZoom /
+  zoom; then left and top = placeAxis(zoomAxis(...)) with the point between the two fingers before and now. So
+  moving both fingers during the pinch also moves the picture. visible = the screen width for x and visibleBottom for y.
+- When the fingers lift with a zoom below 1.05, animate back to exactly 1 (150 ms).
+- Three-finger drag while zoomed in: left += dx, top += dy, each through placeAxis.
+- Apply it to the SurfaceView only, without changing its layout size: pivotX = 0, pivotY = 0, scaleX = scaleY = zoom,
+  translationX = left - fitLeft, translationY = top - fitTop. (Android 7 and newer move and scale a SurfaceView in
+  step with the other views.) Call these inside the touch event, not through Compose state, so it stays smooth.
+- When zoom goes above 1 send kind 18 with 1, back at 1 send kind 18 with 0. After every new connection send
+  kind 18 with 1 if still zoomed in.
+- In Trackpad mode, on every type 17 while zoomed in and no zoom or three-finger gesture runs, keep the pointer in view:
+  left = followAxis(left, pictureWidth, screenWidth, screenWidth, x / 65535f, x / 65535f, 48 dp, center = false), and the
+  same for top with y and visibleBottom, but leave top alone while the phone keyboard is open (type 14 decides then). In Direct touch
+  ignore type 17.
+- While pinching, and 1 s after, show a small dark pill at the top center with the zoom, e.g. "150%", and a × that
+  goes back to 100%. The pill is also shown for 3 s after every pinch that ends zoomed in, then it fades away.
+- Zoom stays while the menu opens, the quality changes or the app reconnects. Reset it to 1 when the monitor changes,
+  the picture's aspect ratio changes, or the stream screen is opened for a new connection.
+- While the on-screen gamepad is visible, two fingers never zoom or scroll (they are on the controls), and the zoom stays as it is.
+- Unit test (px):
+  placeAxis(-50, 1080, 1080, 1080) = 0; placeAxis(500, 3840, 2400, 2400) = 0; placeAxis(-9999, 3840, 2400, 2400) = -1440;
+  placeAxis(0, 1920, 2400, 2400) = 240 (centered);
+  zoomAxis(0, 600, 600, 2) = -600; zoomAxis(-600, 600, 700, 1) = -500;
+  followAxis with size 1080, full 1080, visible 400, margin 60, center true: from 0.92592, to 0.94444, pos 0 → -680;
+  from 0.45777, to 0.47303, pos 0 → about -302.6; from 0.01526, to 0.03052, pos 0 → 0; pos -680 with from 0.92592,
+  to 0.94444 → -680; and with visible 1080, pos -680 → 0;
+  followAxis(0, 3840, 2400, 2400, 0.75, 0.75, 120, false) = -600;
+  twoFinger(40, 20, 24) = ZOOM; twoFinger(5, 60, 24) = SCROLL; twoFinger(10, 10, 24) = null.
+
+==================================================
+TOUCH CIRCLES (show every touch and gesture)
+==================================================
+
+Every touch on the PC picture shows where it is and what it did, in both touch modes. Draw them in one custom View named
+TouchFeedbackView (Canvas), as large as the screen, added to RemoteInputView AFTER the SurfaceView so it is above
+the video. It is not clickable or focusable and its onTouchEvent returns false. RemoteInputView tells it what
+happens; it never decides gestures itself.
+- Never call setZOrderOnTop or setZOrderMediaOverlay on the SurfaceView: the video would then cover the circles.
+- Don't draw the circles in RemoteInputView's own onDraw or on the SurfaceView's Canvas: neither can be seen over the video.
+- The circles are drawn at the fingers and are not scaled or moved by the zoom.
+
+What to draw (teal = #14B8A6; every shape also has a thin #000000 40% outer line, so it shows on white and on black):
+- Finger down: a 44 dp circle at the finger, teal 25% fill and 2 dp teal ring, grows from 60% to 100% size in 80 ms, follows
+  the finger, and fades out in 200 ms after it lifts. One per finger.
+- Left click: a ring that grows from 22 to 40 dp radius and fades out, 300 ms.
+- Double click (two clicks within 400 ms): two such rings, 90 ms apart.
+- Long press: from 200 ms on, an orange (#F59E0B) arc fills around the finger's circle and is full at 600 ms.
+- Right click (long press or two-finger tap): the click ring in orange, at the finger or between the two fingers.
+- Drag: the finger's circle becomes filled (60%) while the button is held.
+- Scroll: both finger circles, and between them a 36 dp dark round badge with an arrow in the scroll direction (up, down, left, right).
+- Zoom: both finger circles joined by a 2 dp teal line.
+- Three-finger move: the three circles and a four-way arrow badge between them.
+Use one ValueAnimator or postInvalidateOnAnimation, and stop redrawing when nothing is visible. Make no objects inside
+onDraw. Animations must also finish when the next touch starts meanwhile (keep a small list of running rings, at most 10).
 
 ==================================================
 SESSION MENU (the floating button on the stream screen)
@@ -632,8 +763,81 @@ of audio. (Message type 3, raw PCM, comes only from older PC versions: ignore it
   INFO_OUTPUT_FORMAT_CHANGED and INFO_TRY_AGAIN_LATER.
 - Keep latency low: if more than 6 packets (60 ms) are waiting in the queue, drop the oldest until 2 remain,
   and count the drops. Call play() after the first decoded PCM is written.
+- When type 15 changes to playing, call pause() and play() on the running AudioTrack once: Android gives the earbuds' buttons
+  to the app that started playing last, and this makes that this app.
 - The session menu's Sound switch mutes by pausing the AudioTrack and dropping incoming packets (the PC keeps sending).
-- Stop and release the decoder and the AudioTrack when the stream screen closes or the connection drops.
+- Stop and release the decoder and the AudioTrack when the connection ends or drops, not when the stream screen is only hidden.
+
+==================================================
+MEDIA CONTROLS (notification, lock screen, earbuds, watch)
+==================================================
+
+While connected, the app is a normal media player for Android, like YouTube or Spotify: it has a player in the
+notification shade and on the lock screen, and the buttons of Bluetooth earbuds, a watch or a headset reach it. Every
+command goes to the PC, which controls whatever plays there. Use the platform classes android.media.session.MediaSession and
+Notification.MediaStyle; no extra library.
+
+A. SERVICE
+- StreamService, a foreground service (android:foregroundServiceType="mediaPlayback", exported false), owns the connection:
+  the socket, the reader, writer, ping, audio and file threads, the MediaSession and the notification. The stream
+  screen binds to it and only adds the picture and the touch input. Start it with startForegroundService when the user connects (the
+  app is visible then, as Android 12 requires), and call startForeground at once with
+  ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK. Return START_NOT_STICKY.
+- When the connection ends (Disconnect, an error, reconnecting failed): release the MediaSession, stopForeground(STOP_FOREGROUND_REMOVE) and stopSelf.
+- The stream Activity has launchMode="singleTop"; tapping the notification brings the running stream back.
+
+B. MEDIA SESSION
+- Create one MediaSession per connection, setActive(true) as soon as the PC answered status 0.
+- On every type 15:
+  - MediaMetadata: METADATA_KEY_TITLE, METADATA_KEY_ARTIST, METADATA_KEY_ALBUM, METADATA_KEY_DURATION (leave it out if
+    duration is 0) and METADATA_KEY_ALBUM_ART. If title is empty: title = "PC sound", artist = the PC's name.
+    If state is none: title = the PC's name, artist = "Nothing playing", no cover.
+  - PlaybackState: STATE_PLAYING with speed 1f, or STATE_PAUSED with speed 0f (also for none), the position, and
+    SystemClock.elapsedRealtime() as the update time. The seek bar then runs by itself. Actions always: ACTION_PLAY or
+    ACTION_PAUSE or ACTION_PLAY_PAUSE or ACTION_SKIP_TO_NEXT or ACTION_SKIP_TO_PREVIOUS; plus ACTION_SEEK_TO when seek is
+    true. Always keep next and previous, even when the PC says false: earbuds and watches need them.
+    Add one custom action "Disconnect" (× icon).
+- Cover: keep the last type 16 by its number, decode it off the main thread with inSampleSize to at most 512 px on the longer side, and use it
+  when its number equals art. art = 0 or a picture that can't be decoded: the app's logo.
+- MediaSession.Callback: onPlay → kind 19 [1], onPause → [2], onSkipToNext → [4], onSkipToPrevious → [5], onSeekTo(ms) → [6 + u64 ms],
+  onStop → [2], onCustomAction "Disconnect" → disconnect. Do not override onMediaButtonEvent: Android's own version already
+  turns the earbuds' tap, double tap and long keys into these calls.
+- After onPlay, onPause or onSeekTo show the new state right away; the PC's next type 15 corrects it if needed.
+- Older PC app: if no type 15 came within 3 s after connecting, send key presses instead (kind 6, down then up): play and pause = VK 0xB3,
+  next = 0xB0, previous = 0xB1. Flip the shown state on each play or pause, title = the PC's name, no seek bar.
+- Never consume KEYCODE_MEDIA_* keys or the volume keys in dispatchKeyEvent. Volume keys, and the volume on earbuds or a watch, change the
+  phone's own media volume.
+
+C. NOTIFICATION
+- Channel "media", name "Now playing", IMPORTANCE_LOW, no badge. One ongoing notification: small icon = the app's logo in one
+  color, title, artist, cover as large icon, VISIBILITY_PUBLIC, CATEGORY_TRANSPORT, Notification.MediaStyle() with setMediaSession(token) and
+  setShowActionsInCompactView(0, 1, 2).
+- Actions: Previous, Play or Pause (matching the state), Next, Disconnect (×). Each is a PendingIntent to StreamService (FLAG_IMMUTABLE)
+  and does the same as the session callback.
+- Update it only when the title, artist, cover or state changes, not for the position.
+
+D. LEAVING THE STREAM SCREEN (screen off, Home button, another app)
+- If "Keep playing when the phone is locked" is on: the connection stays. In surfaceDestroyed stop and release the video
+  decoder and its render thread only, send kind 20 with 0 and skip any video frame that still arrives. Sound, media controls,
+  clipboard from the PC and file transfers go on. Hold a PARTIAL_WAKE_LOCK and a WifiLock (WIFI_MODE_FULL_HIGH_PERF) while in the
+  background, and release both when the stream screen is back or the connection ends.
+- When the stream screen is back (surfaceCreated): send kind 20 with 1 and start the decoder at the next keyframe. If no keyframe comes
+  within 3 s (older PC app), reconnect with the saved token.
+- If the connection is made again in the background, send kind 20 with 0 right after status 0.
+- In the background with nothing playing (state not playing) for 30 minutes and no file transfer: disconnect, to save battery.
+- Swiping the app away from the recent apps (onTaskRemoved): disconnect.
+- If the setting is off: leaving the stream screen closes the connection, and coming back reconnects.
+
+E. CALLS AND OTHER APPS
+- When type 15 changes to playing and Sound is on, request audio focus: AudioFocusRequest AUDIOFOCUS_GAIN, USAGE_MEDIA. PC sound itself
+  (games, Windows sounds) never requests it.
+- AUDIOFOCUS_LOSS_TRANSIENT (a phone call): send pause if the PC is playing, and send play again on AUDIOFOCUS_GAIN, but only if this pause
+  was sent by the app. AUDIOFOCUS_LOSS (another player started): send pause and abandon the focus.
+  AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK: AudioTrack volume 0.3 until AUDIOFOCUS_GAIN.
+- AudioManager.ACTION_AUDIO_BECOMING_NOISY (earbuds disconnected), receiver registered while connected: send pause if the PC is playing,
+  so its sound doesn't suddenly come out of the phone's speaker.
+- Sound switched off, or "Play PC sound" off: the notification still works. When type 15 changes to playing, play 300 ms of silence once through an
+  AudioTrack with USAGE_MEDIA, so Android still sends the earbuds' buttons to this app.
 
 ==================================================
 CLIPBOARD
@@ -691,8 +895,9 @@ DECODING (the important part for latency)
   6. File sender, only while a phone-to-PC transfer runs (see FILES).
 - On INFO_OUTPUT_FORMAT_CHANGED read the video width and height (use crop-left/right/top/bottom when present)
   and resize the SurfaceView to keep the aspect ratio; update the video rectangle used for direct touch.
-- Start everything in surfaceCreated. In surfaceDestroyed close the socket, stop all threads, stop and release
-  the decoder and the AudioTrack. Before closing, send key-up for any sticky modifier still held.
+- The video decoder and render thread live from surfaceCreated to surfaceDestroyed. The connection and all other threads belong to
+  StreamService (see MEDIA CONTROLS). In surfaceDestroyed release every key and button still held and set all gamepads to 0. When the
+  connection is closed, stop all threads and release the AudioTrack; before closing, send key-up for any sticky modifier still held.
 
 ==================================================
 STATS OVERLAY (refresh once per second, when enabled)
@@ -809,5 +1014,18 @@ MONITORS
   <displays>"; tapping it sends kind 15 with (display + 1) % displays. The PC restarts the stream on that
   monitor (a short pause, then a new type 7 and a keyframe). Direct-touch positions automatically map to the
   monitor being shown; nothing else to change on the phone.
+
+==================================================
+MUST STILL WORK (check each one in the code before you finish)
+==================================================
+
+1. Pinch with two fingers zooms the picture from 100% to 500% around the fingers, in Trackpad and in Direct touch mode.
+2. Two fingers moving together scroll, and never zoom by accident. A pinch never clicks, drags or scrolls on the PC.
+3. While zoomed in, a tap in Direct touch lands on the exact spot under the finger, and in Trackpad mode the picture follows the pointer.
+4. Every tap, long press, drag, scroll and pinch shows its circles above the video.
+5. The notification player shows what plays on the PC, and its buttons, the lock screen, earbuds and a watch control the PC.
+6. With the phone locked, the PC's sound goes on, and unlocking brings the picture back within about 3 seconds.
+7. Everything else described above: home screen, connect by ID, keyboard with the picture sliding up, session menu, gamepad,
+   games, files, monitors, clipboard, reconnect.
 
 Deliver the complete project with every file. No placeholders, no TODOs, no features beyond this.
