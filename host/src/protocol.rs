@@ -38,6 +38,10 @@
 //!     type 13 notice:                  UTF-8 text to show briefly on the phone
 //!     type 14 typing spot:             u16 top, u16 bottom (0..65535 down the streamed monitor) of the text cursor
 //!                                      or mouse pointer, sent on change while the phone's keyboard is open
+//!     type 15 now playing:             UTF-8 JSON, see media::NowPlaying. Sent once at the start and on change
+//!     type 16 cover:                   u32 number (the "art" of type 15), then a JPEG or PNG file
+//!     type 17 mouse pointer:           u16 x, u16 y (0..65535 across the streamed monitor), sent on change
+//!                                      while the phone is zoomed in
 //!
 //! And phone -> host messages:   u8 kind, u16 payload_len, payload
 //!     kind 1 ping:           u64 phone_time_us
@@ -58,6 +62,11 @@
 //!     kind 15 display:       u8 monitor index to stream
 //!     kind 16 file cancel:   u32 file_id (stop a PC -> phone transfer, or abandon a phone -> PC one)
 //!     kind 17 keyboard:      u8 open (1 the phone's on-screen keyboard is open, 0 closed)
+//!     kind 18 zoomed:        u8 on (1 the phone is zoomed in and wants type 17, 0 not any more)
+//!     kind 19 media:         u8 command (1 play, 2 pause, 3 play/pause, 4 next, 5 previous,
+//!                            6 seek, followed by u64 milliseconds)
+//!     kind 20 video:         u8 on (0 stop sending video, the phone's screen is off or shows another app;
+//!                            1 start again with stream info and a keyframe). Sound and the rest go on.
 
 pub const MAGIC: &[u8; 4] = b"RPH3";
 pub const HELLO_AUTH: u8 = 1;
@@ -94,12 +103,17 @@ pub const TYPE_FILE_END: u8 = 11;
 pub const TYPE_FILE_RESULT: u8 = 12;
 pub const TYPE_NOTICE: u8 = 13;
 pub const TYPE_TYPING_SPOT: u8 = 14;
+pub const TYPE_NOW_PLAYING: u8 = 15;
+pub const TYPE_COVER: u8 = 16;
+pub const TYPE_POINTER: u8 = 17;
 
 /// Largest file chunk either side sends.
 pub const FILE_CHUNK: usize = 60_000;
 
 /// Largest phone -> host payload we accept (clipboard text).
 pub const MAX_IN_PAYLOAD: usize = u16::MAX as usize;
+
+use crate::media::MediaCommand;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InMsg {
@@ -120,6 +134,9 @@ pub enum InMsg {
     Display(u8),
     FileCancel(u32),
     Keyboard(bool),
+    Zoomed(bool),
+    Media(MediaCommand),
+    Video(bool),
     Unknown(u8),
 }
 
@@ -163,6 +180,15 @@ pub fn file_result(id: u32, ok: bool, message: &str) -> Vec<u8> {
 
 pub fn typing_spot(top: u16, bottom: u16) -> Vec<u8> {
     [top.to_be_bytes(), bottom.to_be_bytes()].concat()
+}
+
+/// A cover picture with its number.
+pub fn cover(number: u32, image: &[u8]) -> Vec<u8> {
+    [&number.to_be_bytes()[..], image].concat()
+}
+
+pub fn pointer(x: u16, y: u16) -> Vec<u8> {
+    [x.to_be_bytes(), y.to_be_bytes()].concat()
 }
 
 pub fn reply(status: u8) -> Vec<u8> {
@@ -260,6 +286,9 @@ fn parse(kind: u8, p: &[u8]) -> InMsg {
         (15, 1) => InMsg::Display(p[0]),
         (16, 4) => InMsg::FileCancel(u32_at(p, 0)),
         (17, 1) => InMsg::Keyboard(p[0] != 0),
+        (18, 1) => InMsg::Zoomed(p[0] != 0),
+        (19, _) => MediaCommand::parse(p).map_or(InMsg::Unknown(19), InMsg::Media),
+        (20, 1) => InMsg::Video(p[0] != 0),
         (k, _) => InMsg::Unknown(k),
     }
 }
@@ -316,6 +345,10 @@ mod tests {
         b.extend([15, 0, 1, 2]);
         b.extend([16, 0, 4, 0, 0, 0, 9]);
         b.extend([17, 0, 1, 1]);
+        b.extend([18, 0, 1, 1]);
+        b.extend([19, 0, 1, 4]);
+        b.extend([20, 0, 1, 0]);
+        b.extend([19, 0, 1, 77]);
         let m = drain_messages(&mut b);
         assert_eq!(
             m[0],
@@ -329,6 +362,11 @@ mod tests {
         assert_eq!(m[6], InMsg::Display(2));
         assert_eq!(m[7], InMsg::FileCancel(9));
         assert_eq!(m[8], InMsg::Keyboard(true));
+        assert_eq!(m[9], InMsg::Zoomed(true));
+        assert_eq!(m[10], InMsg::Media(MediaCommand::Next));
+        assert_eq!(m[11], InMsg::Video(false));
+        assert_eq!(m[12], InMsg::Unknown(19));
+        assert_eq!(cover(2, &[7]), vec![0, 0, 0, 2, 7]);
         assert_eq!(typing_spot(0x1234, 0x5678), vec![0x12, 0x34, 0x56, 0x78]);
         assert!(b.is_empty());
         assert_eq!(file_result(7, true, "ok"), vec![0, 0, 0, 7, 1, b'o', b'k']);

@@ -29,7 +29,9 @@ use crate::gamepad::{self, Gamepads, PadStatus};
 use crate::identity::{self, HostIdentity, PairedDevices};
 use crate::input::Injector;
 use crate::library;
+use crate::media::{MediaUpdate, MediaWatch};
 use crate::pairing::{self, PairingWindow};
+use crate::pointer::{self, PointerWatch};
 use crate::protocol::{self, InMsg};
 use crate::tls::{self, TlsChannel};
 use crate::typing::{self, TypingWatch};
@@ -53,6 +55,8 @@ const IDLE_TICK: Duration = Duration::from_millis(50);
 const VPN_CHECK: Duration = Duration::from_secs(10);
 /// How long the stream loop waits for a video frame before servicing sound, input and commands.
 const STREAM_TICK: Duration = Duration::from_millis(2);
+/// The same while video is paused; sound comes in 10 ms pieces.
+const PAUSED_TICK: Duration = Duration::from_millis(5);
 
 /// A VPN this PC is on, and where other devices on that VPN reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -729,7 +733,9 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         Some(p) => start_encoder(&live, Some(p), &log).or_else(|_| start_encoder(&live, None, &log)),
         None => start_encoder(&live, None, &log),
     };
-    let (mut encoder, first, mut path) = started?;
+    let (encoder, first, mut path) = started?;
+    // None while the phone doesn't show the picture.
+    let mut encoder = Some(encoder);
     st.known_path = Some(path);
     let pad_status = st.pad;
     let info = |live: &Config, count: usize| {
@@ -758,6 +764,12 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     let mut outbox = Outbox::new();
     // Runs only while the phone's keyboard is open.
     let mut typing: Option<(TypingWatch, typing::Tracker)> = None;
+    // Runs only while the phone is zoomed in.
+    let mut pointer: Option<PointerWatch> = None;
+    let media = {
+        let l = Arc::clone(&log);
+        MediaWatch::start(move |m| l(m))
+    };
 
     let mut inbuf = Vec::new();
     let mut stats = Stats::new();
@@ -768,7 +780,15 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     let mut restart_with: Option<&'static str> = None;
 
     loop {
-        match encoder.frames.recv_timeout(STREAM_TICK) {
+        let next = match &encoder {
+            Some(e) => e.frames.recv_timeout(STREAM_TICK),
+            None => {
+                thread::sleep(PAUSED_TICK);
+                last_frame = Instant::now();
+                Err(RecvTimeoutError::Timeout)
+            }
+        };
+        match next {
             Ok(frame) => {
                 let t = Instant::now();
                 if let Err(e) = send_frame(&mut ch, &frame, epoch) {
@@ -791,14 +811,14 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                     RecvTimeoutError::Disconnected => "screen capture stopped (see the [ffmpeg] lines)",
                 };
                 log(format!("{what}; restarting it"));
-                drop(encoder);
+                drop(encoder.take()); // ends the old ffmpeg before the new one starts
                 monitors = displays::list(); // a monitor may have been plugged in or out
                 if live.display as usize >= monitors.len().max(1) {
                     live.display = 0;
                 }
                 injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
                 let (enc, first, p) = restart_encoder(&live, path, &log, &mut restarts)?;
-                encoder = enc;
+                encoder = Some(enc);
                 path = p;
                 st.known_path = Some(p);
                 if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
@@ -819,15 +839,17 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 level.mbps,
                 level.fps
             ));
-            restart_with = Some("quality");
+            if encoder.is_some() {
+                restart_with = Some("quality");
+            }
         }
         if let Some(why) = restart_with.take() {
-            drop(encoder);
+            drop(encoder.take());
             let (enc, first, p) = match start_encoder(&live, Some(path), &log) {
                 Ok(r) => r,
                 Err(_) => restart_encoder(&live, path, &log, &mut restarts)?,
             };
-            encoder = enc;
+            encoder = Some(enc);
             path = p;
             if why == "display" {
                 log(format!("now streaming display {}", live.display));
@@ -864,6 +886,24 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 if let Err(e) = ch.send(&msg) {
                     return Err(send_failed(e));
                 }
+            }
+        }
+        if let Some(watch) = &pointer {
+            let monitor = monitors.get(live.display as usize).copied().unwrap_or_else(displays::virtual_screen);
+            if let Some((x, y)) = watch.positions.try_iter().last().and_then(|p| pointer::on_monitor(p, monitor)) {
+                let msg = protocol::encode_message(protocol::TYPE_POINTER, now_us(epoch), &protocol::pointer(x, y));
+                if let Err(e) = ch.send(&msg) {
+                    return Err(send_failed(e));
+                }
+            }
+        }
+        for update in media.updates.try_iter() {
+            let (kind, payload) = match update {
+                MediaUpdate::Now(n) => (protocol::TYPE_NOW_PLAYING, n.to_json()),
+                MediaUpdate::Art(number, image) => (protocol::TYPE_COVER, protocol::cover(number, &image)),
+            };
+            if let Err(e) = ch.send(&protocol::encode_message(kind, now_us(epoch), &payload)) {
+                return Err(send_failed(e));
             }
         }
         // One file piece per turn keeps video and sound flowing while a file goes out.
@@ -960,7 +1000,9 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                     if (i as usize) < count && i as u32 != live.display {
                         live.display = i as u32;
                         injector.set_area(monitors.get(i as usize).copied(), displays::virtual_screen());
-                        restart_with = Some("display");
+                        if encoder.is_some() {
+                            restart_with = Some("display");
+                        }
                     }
                 }
                 // A repeated "open" starts over, so the phone gets the current spot again.
@@ -969,6 +1011,28 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                         let l = Arc::clone(&log);
                         (TypingWatch::start(move |m| l(m)), typing::Tracker::default())
                     });
+                }
+                InMsg::Zoomed(on) => {
+                    pointer = (on && !cfg.no_input).then(|| {
+                        let l = Arc::clone(&log);
+                        PointerWatch::start(move |m| l(m))
+                    });
+                }
+                InMsg::Media(c) => {
+                    if !cfg.no_input {
+                        media.send(c);
+                    }
+                }
+                InMsg::Video(false) => {
+                    if encoder.take().is_some() {
+                        log("phone's screen is off or shows another app: video paused, sound goes on".into());
+                    }
+                    restart_with = None;
+                }
+                InMsg::Video(true) => {
+                    if encoder.is_none() {
+                        restart_with = Some("video");
+                    }
                 }
                 InMsg::Unknown(_) => {}
                 input => {

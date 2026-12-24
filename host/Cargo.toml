@@ -29,8 +29,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }
-# DXGI, to list monitors in the order ffmpeg's ddagrab numbers them; accessibility, to find the text cursor.
+# DXGI, to list monitors in the order ffmpeg's ddagrab numbers them; accessibility, to find the text cursor;
+# media sessions, to show and control what is playing.
 windows = { version = "0.62", features = [
+    "Media_Control",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
