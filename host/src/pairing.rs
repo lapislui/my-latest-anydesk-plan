@@ -36,11 +36,11 @@ impl PairingWindow {
         self.is_open() && constant_time_eq(&self.secret, secret)
     }
 
-    /// `tailscale` and `internet` are extra addresses the phone can use away from home.
-    pub fn link(&self, address: &str, fingerprint: &str, host_name: &str, tailscale: Option<&str>, internet: Option<&str>) -> String {
+    /// `vpn` and `internet` are extra addresses the phone can use away from home.
+    pub fn link(&self, address: &str, fingerprint: &str, host_name: &str, vpn: Option<&str>, internet: Option<&str>) -> String {
         let name: String = host_name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect();
         let mut link = format!("rph://pair?a={address}&f={fingerprint}&s={}&n={name}", hex(&self.secret));
-        if let Some(t) = tailscale {
+        if let Some(t) = vpn {
             link.push_str(&format!("&t={t}"));
         }
         if let Some(w) = internet {

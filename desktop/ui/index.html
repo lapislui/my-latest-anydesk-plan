@@ -7,134 +7,281 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <!-- Top bar: app name and the session tab -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="4" width="20" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M10 7.8v5.4l4.6-2.7z" fill="currentColor"/>
+        <path d="M8 21h8M12 17v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <span>Remote Play</span>
+    </div>
+    <div class="session-tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 20h6" stroke="currentColor" stroke-width="1.8"/></svg>
+      This PC
+    </div>
+  </header>
+
+  <!-- Address bar: status dot, remote ID box, menu -->
+  <div class="addressbar">
+    <span class="dot" id="dot" title="Status"></span>
+    <form id="remote-form" class="grow" autocomplete="off">
+      <input type="text" id="remote-addr" placeholder="Enter remote PC ID">
+    </form>
+    <button type="submit" form="remote-form" class="icon" id="remote-go" title="Connect">
+      <svg viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="icon" id="menu-btn" title="Settings and log">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="banner info" id="remote-note" hidden>
+    Connecting from this PC to another PC comes in the next update. Today, connect to this PC from the phone app using the ID below.
+  </div>
+  <div class="banner bad" id="error" hidden></div>
+
   <main>
-    <section class="card" id="status-card">
-      <div class="row">
-        <span class="dot" id="dot"></span>
-        <div class="grow">
-          <div class="title" id="status-title">Starting…</div>
-          <div class="sub" id="status-sub"></div>
+    <!-- Big ID -->
+    <section class="hero">
+      <span class="hero-label">This PC's ID</span>
+      <span class="pcid" id="pc-id">…</span>
+      <span class="info-wrap">
+        <button class="icon round" id="id-info" title="About this ID">i</button>
+        <span class="popover" id="id-popover" hidden>
+          Type this ID in the phone app to connect. When you choose “Ask to connect”, the phone shows a check code; it must match <b id="check-code">…</b>.
+        </span>
+      </span>
+      <button class="outline" id="copy-id">
+        <svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        Copy
+      </button>
+      <button class="outline" id="pair">
+        <svg viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        Pair a phone
+      </button>
+    </section>
+
+    <div class="statusline">
+      <span class="title" id="status-title">Starting…</span>
+      <span class="sub" id="status-sub"></span>
+      <button id="disconnect" class="outline small" hidden>Disconnect</button>
+      <button id="retry" class="small" hidden>Retry</button>
+    </div>
+
+    <!-- Tabs -->
+    <nav class="tabs" id="tabs">
+      <button data-tab="overview" class="on">Overview</button>
+      <button data-tab="devices">Paired devices</button>
+      <button data-tab="games">Game library</button>
+      <button data-tab="access">Who can connect</button>
+    </nav>
+
+    <!-- Overview: tiles + paired devices row -->
+    <section class="panel" id="tab-overview">
+      <h3 class="section"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>At a glance</h3>
+      <div class="tiles">
+        <article class="tile wide t-net">
+          <h4>Connection mode</h4>
+          <p>Only the way you pick is open. The firewall refuses the others.</p>
+          <div class="seg" id="mode">
+            <button type="button" data-mode="l">Home Wi-Fi</button>
+            <button type="button" data-mode="t">VPN</button>
+            <button type="button" data-mode="i">Internet</button>
+            <button type="button" data-mode="lti">All</button>
+          </div>
+          <p class="small-text" id="mode-msg"></p>
+          <p class="small-text" id="reach-lan"></p>
+          <p class="small-text" id="reach-vpn"></p>
+          <p class="small-text" id="reach-router"></p>
+        </article>
+
+        <article class="tile t-access">
+          <h4>Who can connect</h4>
+          <p id="access-summary">Ask me, PIN and password logins.</p>
+          <a href="#" class="tile-link" data-goto="access">Manage</a>
+        </article>
+
+        <article class="tile t-pad">
+          <h4>Game controller</h4>
+          <p id="pad-text">Checking…</p>
+          <div class="tile-actions" id="pad-actions" hidden>
+            <button id="pad-install" class="light">Get the driver</button>
+            <button id="pad-recheck" class="ghost">Check again</button>
+          </div>
+        </article>
+
+        <article class="tile t-files">
+          <h4>Files</h4>
+          <p id="files-text">Files from the phone are saved in Downloads\Remote Play.</p>
+          <div class="tile-actions">
+            <button id="send-file" class="light">Send to phone</button>
+            <button id="open-received" class="ghost">Received</button>
+          </div>
+        </article>
+      </div>
+
+      <h3 class="section">
+        <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        Paired devices
+        <a href="#" class="show-all" data-goto="devices">Show all</a>
+      </h3>
+      <div class="cards" id="recent-phones"></div>
+      <p class="empty" id="no-recent" hidden>No phones yet. Press “Pair a phone” above, or connect with the ID.</p>
+    </section>
+
+    <!-- Paired devices -->
+    <section class="panel" id="tab-devices" hidden>
+      <h3 class="section">Paired devices</h3>
+      <div class="cards" id="phones"></div>
+      <p class="empty" id="no-phones" hidden>No phones yet. Press “Pair a phone” above, or connect with the ID.</p>
+    </section>
+
+    <!-- Game library -->
+    <section class="panel" id="tab-games" hidden>
+      <h3 class="section">Game library
+        <span class="grow"></span>
+        <input type="text" id="game-name" placeholder="Name (optional)">
+        <button id="add-game" class="small">Add a game…</button>
+        <button id="rescan" class="outline small">Rescan</button>
+      </h3>
+      <p class="sub">Installed Steam and Epic games are found automatically. Add any other game by picking its program.</p>
+      <div class="cards" id="games"></div>
+      <p class="empty" id="no-games" hidden>No games found yet.</p>
+    </section>
+
+    <!-- Access -->
+    <section class="panel" id="tab-access" hidden>
+      <h3 class="section">Who can connect by ID
+        <span class="grow"></span>
+        <button id="unlock" class="small">Unlock with Windows Hello</button>
+      </h3>
+      <p class="sub" id="access-msg">Locked. Unlock to see or change accounts and access.</p>
+      <div id="access" hidden>
+        <div class="box">
+          <label class="check"><input type="checkbox" id="allow-requests"> Ask me: show Accept / Decline when someone connects by ID</label>
+          <label class="check"><input type="checkbox" id="allow-accounts"> Unattended: allow login with an account's PIN or password</label>
+          <button id="save-access" class="outline small">Save access</button>
         </div>
-        <button id="disconnect" class="secondary" hidden>Disconnect</button>
-        <button id="retry" hidden>Retry</button>
-      </div>
-      <div class="error" id="error" hidden></div>
-    </section>
-
-    <section class="card">
-      <h2>Connection mode</h2>
-      <p class="sub">Pick one. Only that way is open; the firewall and the app refuse the others.</p>
-      <div class="seg" id="mode">
-        <button type="button" data-mode="l">Home Wi-Fi</button>
-        <button type="button" data-mode="t">Tailscale</button>
-        <button type="button" data-mode="i">Internet</button>
-        <button type="button" data-mode="lti">All (automatic)</button>
-      </div>
-      <p class="sub" id="mode-msg"></p>
-      <p class="sub" id="reach-lan"></p>
-      <p class="sub" id="reach-ts"></p>
-      <p class="sub" id="reach-router"></p>
-    </section>
-
-    <section class="card">
-      <h2>Game controller</h2>
-      <p class="sub" id="pad-text">Checking…</p>
-      <div class="row end" id="pad-actions" hidden>
-        <button id="pad-install">Download the controller driver</button>
-        <button id="pad-recheck" class="secondary">I installed it, check again</button>
+        <div class="box">
+          <h4>Accounts</h4>
+          <ul id="accounts" class="list"></ul>
+          <p class="sub" id="no-accounts">No accounts yet. Add one to connect without anyone at the PC.</p>
+          <div class="grid">
+            <label>Username<input type="text" id="acc-user" autocomplete="off"></label>
+            <label>Type
+              <select id="acc-kind">
+                <option value="pin">6-digit PIN</option>
+                <option value="password">Password</option>
+              </select>
+            </label>
+            <label>PIN or password<input type="password" id="acc-secret" autocomplete="new-password"></label>
+            <label>Repeat<input type="password" id="acc-secret2" autocomplete="new-password"></label>
+          </div>
+          <div class="row end">
+            <span class="sub grow" id="acc-msg"></span>
+            <button id="acc-save">Save account</button>
+          </div>
+        </div>
       </div>
     </section>
+  </main>
 
-    <section class="card">
-      <div class="row">
-        <h2 class="grow">Files</h2>
-        <button id="send-file">Send a file to the phone</button>
-        <button id="open-received" class="secondary">Received files</button>
-      </div>
-      <p class="sub" id="files-text">Files from the phone are saved in Downloads\Remote Play.</p>
-    </section>
-
-    <section class="card">
-      <details id="games-box">
-        <summary><h2>Game library</h2></summary>
-        <p class="sub">Installed Steam and Epic games are found automatically. Add any other game by picking its program.</p>
-        <ul id="games"></ul>
-        <p class="sub" id="no-games" hidden>No games found yet.</p>
+  <!-- Side drawer: settings and activity log -->
+  <div class="scrim" id="scrim" hidden></div>
+  <aside class="drawer" id="drawer" hidden>
+    <div class="drawer-head">
+      <nav class="tabs small" id="drawer-tabs">
+        <button data-dtab="settings" class="on">Settings</button>
+        <button data-dtab="log">Activity log</button>
+      </nav>
+      <button class="icon" id="drawer-close" title="Close">✕</button>
+    </div>
+    <div id="dtab-settings">
+      <form id="settings">
+        <label class="check"><input type="checkbox" name="control"> Let the phone control mouse and keyboard</label>
+        <label class="check"><input type="checkbox" name="sound"> Send PC sound to the phone</label>
+        <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
+        <label class="check"><input type="checkbox" name="gamepad"> Let the phone act as an Xbox controller</label>
+        <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
+        <div class="grid">
+          <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
+          <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>
+          <label>Monitor<select name="display" id="display-select"></select></label>
+          <label>Video codec
+            <select name="codec">
+              <option value="h264">H.264 (most compatible)</option>
+              <option value="hevc">H.265 (sharper on slow Wi-Fi / data)</option>
+            </select>
+          </label>
+          <label>Port<input type="number" name="port" min="1" max="65535"></label>
+          <label>Capture
+            <select name="capture_path">
+              <option value="auto">Automatic</option>
+              <option value="direct">Direct (fastest)</option>
+              <option value="copy">Copy (hybrid laptops)</option>
+            </select>
+          </label>
+          <label class="span2">ffmpeg.exe path<input type="text" name="ffmpeg" placeholder="installed copy"></label>
+        </div>
         <div class="row end">
-          <input type="text" id="game-name" placeholder="Name (optional)" class="grow">
-          <button id="add-game">Add a game…</button>
-          <button id="rescan" class="secondary">Rescan</button>
+          <span class="sub grow" id="settings-msg"></span>
+          <button type="submit">Save and restart</button>
         </div>
-      </details>
-    </section>
+      </form>
+    </div>
+    <div id="dtab-log" hidden>
+      <pre id="log"></pre>
+    </div>
+  </aside>
 
-    <section class="card">
-      <div class="row">
-        <h2 class="grow">Pair a phone</h2>
-        <button id="pair">Show QR code</button>
-        <button id="cancel-pair" class="secondary" hidden>Cancel</button>
+  <!-- Pair a phone (QR) -->
+  <div class="modal" id="pair-modal" hidden>
+    <div class="dialog">
+      <div class="dialog-head">
+        <span class="title">Pair a phone</span>
+        <button class="icon" id="cancel-pair" title="Cancel">✕</button>
       </div>
-      <div id="pairing" hidden>
-        <p class="sub">In the phone app tap <b>Pair with PC</b> and scan this code. It works once and expires in <span id="countdown">5:00</span>.</p>
+      <div id="pairing">
+        <p class="sub">In the phone app tap <b>Pair with PC</b> and scan this code. It works once and expires in <span id="countdown">5:00</span>. Pair at home on the same Wi-Fi: home Wi-Fi is let in while this code shows, in every connection mode. In VPN mode, start Tailscale or ZeroTier on this PC first so the code carries its address.</p>
         <div id="qr"></div>
         <details>
           <summary>Can't scan? Use the link</summary>
           <code id="link"></code>
-          <button id="copy-link" class="secondary small">Copy link</button>
+          <button id="copy-link" class="outline small">Copy link</button>
         </details>
       </div>
-    </section>
+    </div>
+  </div>
 
-    <section class="card">
-      <h2>Paired phones</h2>
-      <ul id="phones"></ul>
-      <p class="sub" id="no-phones" hidden>No phones yet. Use “Show QR code” above.</p>
-    </section>
+  <!-- Incoming connection request -->
+  <div id="request" class="modal" hidden>
+    <div class="dialog request">
+      <div class="req-head">
+        <div class="avatar">
+          <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M11 18h2" stroke="currentColor" stroke-width="2"/></svg>
+        </div>
+        <div class="grow">
+          <div class="title" id="req-name"></div>
+          <div class="sub">wants to connect · <span id="req-peer"></span></div>
+        </div>
+        <span class="req-left" id="req-left"></span>
+      </div>
+      <div class="req-code">
+        <span class="sub">Their screen must show</span>
+        <b id="req-code"></b>
+        <span class="sub">If it doesn't, decline.</span>
+      </div>
+      <label class="check"><input type="checkbox" id="req-remember"> Let this device in next time without asking</label>
+      <div class="row end">
+        <span class="grow"></span>
+        <button id="req-decline" class="danger">Decline</button>
+        <button id="req-accept" class="ok">Accept</button>
+      </div>
+    </div>
+  </div>
 
-    <section class="card">
-      <details id="settings-box">
-        <summary><h2>Settings</h2></summary>
-        <form id="settings">
-          <label class="check"><input type="checkbox" name="control"> Let the phone control mouse and keyboard</label>
-          <label class="check"><input type="checkbox" name="sound"> Send PC sound to the phone</label>
-          <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
-          <label class="check"><input type="checkbox" name="gamepad"> Let the phone act as an Xbox controller</label>
-          <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
-          <div class="grid">
-            <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
-            <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>
-            <label>Monitor<select name="display" id="display-select"></select></label>
-            <label>Video codec
-              <select name="codec">
-                <option value="h264">H.264 (most compatible)</option>
-                <option value="hevc">H.265 (sharper on slow Wi-Fi / data)</option>
-              </select>
-            </label>
-            <label>Port<input type="number" name="port" min="1" max="65535"></label>
-            <label>Capture
-              <select name="capture_path">
-                <option value="auto">Automatic</option>
-                <option value="direct">Direct (fastest)</option>
-                <option value="copy">Copy (hybrid laptops)</option>
-              </select>
-            </label>
-            <label>ffmpeg.exe path<input type="text" name="ffmpeg" placeholder="installed copy"></label>
-          </div>
-          <div class="row end">
-            <span class="sub grow" id="settings-msg"></span>
-            <button type="submit">Save and restart</button>
-          </div>
-        </form>
-      </details>
-    </section>
-
-    <section class="card">
-      <details>
-        <summary><h2>Activity log</h2></summary>
-        <pre id="log"></pre>
-      </details>
-    </section>
-  </main>
+  <div class="toast" id="toast" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>

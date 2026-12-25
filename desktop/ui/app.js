@@ -7,6 +7,18 @@ let pairingExpiresAt = 0;
 let currentSettings = null;
 let lastStatus = null;
 
+function vpnText(allow, vpns) {
+  if (allow.allow_vpn === false) return "VPN: off (not the chosen connection mode).";
+  if (!vpns.length) {
+    return "VPN: none running on this PC. Install Tailscale or ZeroTier here and on the phone to connect from anywhere.";
+  }
+  return vpns
+    .map((v) => v.phone
+      ? `${v.name}: ready at ${v.address}. Works from anywhere when ${v.name} is on in the phone.`
+      : `${v.name}: found at ${v.address}. Windows PCs only, it has no Android app, so your phone can't use it.`)
+    .join("\n");
+}
+
 function renderStatus(s) {
   lastStatus = s;
   $("dot").className = "dot " + s.state;
@@ -30,11 +42,7 @@ function renderStatus(s) {
 
   const allow = currentSettings || {};
   renderMode();
-  $("reach-ts").textContent = allow.allow_tailscale === false
-    ? "Tailscale: off (not the chosen connection mode)."
-    : s.tailscale
-      ? `Tailscale: ready at ${s.tailscale}. Works from anywhere when Tailscale is on in the phone.`
-      : "Tailscale: not running on this PC. Install and sign in to Tailscale to connect from anywhere.";
+  $("reach-vpn").textContent = vpnText(allow, s.vpns || []);
   $("reach-router").textContent = allow.allow_internet === false
     ? "Internet (router port): off (not the chosen connection mode)."
     : s.router
@@ -71,13 +79,15 @@ function renderStatus(s) {
     sel.value = Math.min(keep, count - 1);
   }
 
+  $("pc-id").textContent = s.pc_id || "…";
+  $("check-code").textContent = s.code || "…";
+  renderRequest(s.request);
+
   $("error").hidden = !s.error;
   $("error").textContent = s.error || "";
 
   const p = s.pairing;
-  $("pairing").hidden = !p;
-  $("pair").hidden = !!p;
-  $("cancel-pair").hidden = !p;
+  $("pair-modal").hidden = !p;
   if (p) {
     $("qr").innerHTML = p.qr_svg;
     $("link").textContent = p.link;
@@ -95,25 +105,114 @@ function tick() {
 }
 setInterval(tick, 1000);
 
+const PHONE_ICON = '<svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M11 18h2" stroke="currentColor" stroke-width="1.6"/></svg>';
+const GAME_ICON = '<svg viewBox="0 0 24 24"><path d="M6 8h12a4 4 0 0 1 4 4v1a3 3 0 0 1-5.4 1.8L15 13H9l-1.6 1.8A3 3 0 0 1 2 13v-1a4 4 0 0 1 4-4z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M7 10v4M5 12h4" stroke="currentColor" stroke-width="1.6"/></svg>';
+const SHADES = [
+  ["#3b2a78", "#0f766e"], ["#7c3aed", "#db2777"], ["#0f172a", "#334155"], ["#5b5bd6", "#8b8be8"],
+  ["#b91c1c", "#f97316"], ["#0e7490", "#1e3a8a"], ["#065f46", "#16a34a"], ["#7c2d12", "#a16207"],
+];
+function shade(text) {
+  let h = 0;
+  for (const c of text) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const [a, b] = SHADES[h % SHADES.length];
+  return `linear-gradient(135deg, ${a}, ${b})`;
+}
+
+// One card: big icon, name at the bottom, optional ⋮ menu.
+function makeCard({ name, meta, icon, background, tag, menu, action }) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.style.background = background;
+  card.style.backgroundSize = "cover";
+  card.style.backgroundPosition = "center";
+  const big = document.createElement("div");
+  big.className = "big";
+  big.innerHTML = icon;
+  card.append(big);
+  if (tag) {
+    const t = document.createElement("span");
+    t.className = "tag";
+    t.textContent = tag;
+    card.append(t);
+  }
+  if (action) {
+    action.classList.add("play");
+    card.append(action);
+  }
+  const foot = document.createElement("div");
+  foot.className = "foot";
+  const icon2 = document.createElement("span");
+  icon2.innerHTML = icon;
+  const text = document.createElement("div");
+  text.className = "grow";
+  const n = document.createElement("div");
+  n.className = "name";
+  n.textContent = name;
+  text.append(n);
+  if (meta) {
+    const m = document.createElement("div");
+    m.className = "meta";
+    m.textContent = meta;
+    text.append(m);
+  }
+  foot.append(icon2, text);
+  if (menu && menu.length) {
+    const more = document.createElement("button");
+    more.className = "icon more";
+    more.title = "More";
+    more.textContent = "⋮";
+    more.onclick = (e) => {
+      e.stopPropagation();
+      closeMenus();
+      const box = document.createElement("div");
+      box.className = "menu";
+      menu.forEach(([label, fn]) => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.onclick = (ev) => { ev.stopPropagation(); closeMenus(); fn(); };
+        box.append(b);
+      });
+      card.append(box);
+    };
+    foot.append(more);
+  }
+  card.append(foot);
+  return card;
+}
+function closeMenus() {
+  document.querySelectorAll(".menu").forEach((m) => m.remove());
+}
+document.addEventListener("click", closeMenus);
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), 3000);
+}
+
 async function renderPhones(list) {
   const names = list || (await invoke("list_phones").catch(() => []));
-  const ul = $("phones");
-  ul.innerHTML = "";
-  names.forEach((name, index) => {
-    const li = document.createElement("li");
-    const span = document.createElement("span");
-    span.textContent = name;
-    const btn = document.createElement("button");
-    btn.className = "secondary small";
-    btn.textContent = "Remove";
-    btn.onclick = async () => {
-      if (!confirm(`Remove ${name}? It will have to pair again.`)) return;
-      renderPhones(await invoke("remove_phone", { index }));
-    };
-    li.append(span, btn);
-    ul.append(li);
-  });
+  const fill = (box, items) => {
+    box.innerHTML = "";
+    items.forEach((name, index) => {
+      box.append(makeCard({
+        name,
+        meta: "Paired device",
+        icon: PHONE_ICON,
+        background: shade(name),
+        menu: [["Remove", async () => {
+          if (!confirm(`Remove ${name}? It will have to pair again.`)) return;
+          renderPhones(await invoke("remove_phone", { index }));
+        }]],
+      }));
+    });
+  };
+  fill($("phones"), names);
+  fill($("recent-phones"), names.slice(0, 6));
   $("no-phones").hidden = names.length > 0;
+  $("no-recent").hidden = names.length > 0;
 }
 
 function appendLog(line) {
@@ -128,6 +227,7 @@ function appendLog(line) {
 async function loadSettings() {
   const s = await invoke("get_settings");
   currentSettings = s;
+  renderAccessSummary();
   if (lastStatus) renderStatus(lastStatus);
   const f = $("settings");
   for (const [k, v] of Object.entries(s)) {
@@ -155,10 +255,12 @@ $("settings").addEventListener("submit", async (e) => {
     clipboard: f.elements.clipboard.checked,
     start_with_windows: f.elements.start_with_windows.checked,
     allow_lan: currentSettings.allow_lan,
-    allow_tailscale: currentSettings.allow_tailscale,
+    allow_vpn: currentSettings.allow_vpn,
     allow_internet: currentSettings.allow_internet,
     codec: f.elements.codec.value,
     gamepad: f.elements.gamepad.checked,
+    allow_requests: currentSettings.allow_requests,
+    allow_accounts: currentSettings.allow_accounts,
   };
   $("settings-msg").textContent = "Saving…";
   try {
@@ -171,50 +273,44 @@ $("settings").addEventListener("submit", async (e) => {
 });
 
 function renderGames(list) {
-  const ul = $("games");
-  ul.innerHTML = "";
+  const box = $("games");
+  box.innerHTML = "";
   list.forEach((g) => {
-    const li = document.createElement("li");
-    const span = document.createElement("span");
-    span.textContent = `${g.name}  ·  ${g.source === "custom" ? "added by you" : g.source === "steam" ? "Steam" : "Epic"}`;
-    const actions = document.createElement("span");
+    const source = g.source === "custom" ? "Added by you" : g.source === "steam" ? "Steam" : "Epic";
     const play = document.createElement("button");
-    play.className = "secondary small";
-    play.textContent = "Start";
-    play.onclick = () => invoke("launch_game", { id: g.id }).catch((e) => alert(e));
-    actions.append(play);
-    if (g.source === "custom") {
-      const rm = document.createElement("button");
-      rm.className = "secondary small";
-      rm.textContent = "Remove";
-      rm.onclick = async () => renderGames(await invoke("remove_game", { id: g.id }));
-      actions.append(" ", rm);
-    }
-    li.append(span, actions);
-    ul.append(li);
+    play.className = "small";
+    play.textContent = "▶ Start";
+    play.onclick = () => invoke("launch_game", { id: g.id }).then(() => toast(`Starting ${g.name}…`)).catch((e) => toast(String(e)));
+    const art = g.art && /^https:\/\//.test(g.art) ? `url("${encodeURI(g.art)}") center / cover no-repeat, ` : "";
+    const menu = g.source === "custom"
+      ? [["Remove", async () => renderGames(await invoke("remove_game", { id: g.id }))]]
+      : [];
+    box.append(makeCard({ name: g.name, meta: source, icon: GAME_ICON, background: art + shade(g.name), tag: source, menu, action: play }));
   });
   $("no-games").hidden = list.length > 0;
 }
 
-$("games-box").addEventListener("toggle", async (e) => {
-  if (e.target.open) renderGames(await invoke("list_games"));
-});
-$("rescan").onclick = async () => renderGames(await invoke("list_games"));
+let gamesLoaded = false;
+async function loadGames() {
+  gamesLoaded = true;
+  renderGames(await invoke("list_games").catch(() => []));
+}
+$("rescan").onclick = loadGames;
 $("add-game").onclick = async () => {
   try {
     renderGames(await invoke("add_game", { name: $("game-name").value }));
     $("game-name").value = "";
   } catch (err) {
-    alert(err);
+    toast(String(err));
   }
 };
-$("send-file").onclick = () => invoke("send_file").catch((e) => alert(e));
-$("open-received").onclick = () => invoke("open_received").catch((e) => alert(e));
+$("send-file").onclick = () => invoke("send_file").catch((e) => toast(String(e)));
+$("open-received").onclick = () => invoke("open_received").catch((e) => toast(String(e)));
 $("pad-install").onclick = () => invoke("install_gamepad_driver");
 $("pad-recheck").onclick = () => invoke("restart_engine");
 
 function modeCode(s) {
-  return (s.allow_lan ? "l" : "") + (s.allow_tailscale ? "t" : "") + (s.allow_internet ? "i" : "");
+  return (s.allow_lan ? "l" : "") + (s.allow_vpn ? "t" : "") + (s.allow_internet ? "i" : "");
 }
 
 function renderMode() {
@@ -229,7 +325,7 @@ document.querySelectorAll("#mode button").forEach((b) => {
   b.onclick = async () => {
     if (!currentSettings) return;
     const m = b.dataset.mode;
-    const next = { ...currentSettings, allow_lan: m.includes("l"), allow_tailscale: m.includes("t"), allow_internet: m.includes("i") };
+    const next = { ...currentSettings, allow_lan: m.includes("l"), allow_vpn: m.includes("t"), allow_internet: m.includes("i") };
     $("mode-msg").textContent = "Switching…";
     try {
       await invoke("save_settings", { settings: next });
@@ -238,18 +334,175 @@ document.querySelectorAll("#mode button").forEach((b) => {
       if (lastStatus) renderStatus(lastStatus);
       $("mode-msg").textContent = m === "lti"
         ? "Phones may connect any way. Pick the same mode on the phone."
-        : `Only ${b.textContent} is open now. Pick the same mode on the phone.`;
+        : m === "t"
+          ? "Only VPN is open now. Pick VPN on the phone too (an older phone app calls it Tailscale)."
+          : `Only ${b.textContent} is open now. Pick the same mode on the phone.`;
     } catch (err) {
       $("mode-msg").textContent = String(err);
     }
   };
 });
 
+let requestShownAt = 0;
+let requestId = null;
+function renderRequest(r) {
+  $("request").hidden = !r;
+  if (!r) {
+    requestId = null;
+    return;
+  }
+  if (requestId !== r.id) {
+    requestId = r.id;
+    requestShownAt = Date.now();
+    $("req-remember").checked = false;
+  }
+  $("req-name").textContent = r.name;
+  $("req-peer").textContent = r.peer;
+  $("req-code").textContent = r.code;
+}
+setInterval(() => {
+  if (requestId === null) return;
+  const left = Math.max(0, 30 - Math.round((Date.now() - requestShownAt) / 1000));
+  $("req-left").textContent = `${left} s`;
+}, 500);
+$("req-accept").onclick = () => invoke("answer_request", { id: requestId, accept: true, remember: $("req-remember").checked });
+$("req-decline").onclick = () => invoke("answer_request", { id: requestId, accept: false, remember: false });
+$("copy-id").onclick = async () => {
+  await navigator.clipboard.writeText(($("pc-id").textContent || "").replace(/ /g, ""));
+  toast("ID copied");
+};
+
+function renderAccounts(list) {
+  const ul = $("accounts");
+  ul.innerHTML = "";
+  list.forEach((a) => {
+    const li = document.createElement("li");
+    const span = document.createElement("span");
+    span.textContent = `${a.user}  ·  ${a.kind === "pin" ? "6-digit PIN" : "password"}`;
+    const rm = document.createElement("button");
+    rm.className = "outline small";
+    rm.textContent = "Remove";
+    rm.onclick = async () => {
+      if (!confirm(`Remove account ${a.user}? Devices already logged in with it stay listed under Paired devices.`)) return;
+      try { renderAccounts(await invoke("remove_account", { user: a.user })); } catch (e) { lockAccess(String(e)); }
+    };
+    li.append(span, rm);
+    ul.append(li);
+  });
+  $("no-accounts").hidden = list.length > 0;
+}
+
+function lockAccess(msg) {
+  $("access").hidden = true;
+  $("unlock").hidden = false;
+  $("access-msg").textContent = msg || "Locked. Unlock to see or change accounts and access.";
+}
+
+$("unlock").onclick = async () => {
+  $("access-msg").textContent = "Waiting for Windows Hello…";
+  try {
+    const ok = await invoke("unlock_access");
+    if (!ok) return lockAccess("Windows Hello didn't confirm. Try again.");
+    renderAccounts(await invoke("list_accounts"));
+    $("allow-requests").checked = currentSettings.allow_requests;
+    $("allow-accounts").checked = currentSettings.allow_accounts;
+    $("access").hidden = false;
+    $("unlock").hidden = true;
+    $("access-msg").textContent = "Unlocked for 5 minutes.";
+    setTimeout(() => lockAccess(), 5 * 60 * 1000);
+  } catch (e) {
+    lockAccess(String(e));
+  }
+};
+
+$("save-access").onclick = async () => {
+  try {
+    await invoke("save_access", { allowRequests: $("allow-requests").checked, allowAccounts: $("allow-accounts").checked });
+    currentSettings.allow_requests = $("allow-requests").checked;
+    currentSettings.allow_accounts = $("allow-accounts").checked;
+    renderAccessSummary();
+    $("acc-msg").textContent = "Access saved.";
+  } catch (e) {
+    lockAccess(String(e));
+  }
+};
+
+$("acc-save").onclick = async () => {
+  const user = $("acc-user").value.trim();
+  const kind = $("acc-kind").value;
+  const secret = $("acc-secret").value;
+  if (secret !== $("acc-secret2").value) return ($("acc-msg").textContent = "The two entries don't match.");
+  if (kind === "pin" && !/^[0-9]{6}$/.test(secret)) return ($("acc-msg").textContent = "The PIN must be exactly 6 digits.");
+  try {
+    renderAccounts(await invoke("set_account", { user, kind, secret }));
+    $("acc-secret").value = "";
+    $("acc-secret2").value = "";
+    $("acc-msg").textContent = `Saved ${user}.`;
+  } catch (e) {
+    $("acc-msg").textContent = String(e);
+  }
+};
+
 $("pair").onclick = () => invoke("open_pairing");
 $("cancel-pair").onclick = () => invoke("close_pairing");
 $("disconnect").onclick = () => invoke("disconnect");
 $("retry").onclick = () => invoke("restart_engine");
-$("copy-link").onclick = () => navigator.clipboard.writeText($("link").textContent);
+$("copy-link").onclick = async () => {
+  await navigator.clipboard.writeText($("link").textContent);
+  toast("Link copied");
+};
+
+function renderAccessSummary() {
+  const s = currentSettings || {};
+  const ways = [];
+  if (s.allow_requests !== false) ways.push("you accept on this PC");
+  if (s.allow_accounts !== false) ways.push("an account's PIN or password");
+  $("access-summary").textContent = ways.length
+    ? `A device that has this ID can get in when ${ways.join(", or with ")}. Paired phones always can.`
+    : "Only paired phones can connect. Connecting by ID is off.";
+}
+
+// Tabs
+function showTab(name) {
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll("main .panel").forEach((p) => (p.hidden = p.id !== `tab-${name}`));
+  if (name === "games" && !gamesLoaded) loadGames();
+}
+document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
+document.querySelectorAll("[data-goto]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); showTab(a.dataset.goto); }));
+
+// Drawer with settings and the activity log
+function openDrawer(open) {
+  $("drawer").hidden = !open;
+  $("scrim").hidden = !open;
+}
+function showDrawerTab(name) {
+  document.querySelectorAll("#drawer-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.dtab === name));
+  $("dtab-settings").hidden = name !== "settings";
+  $("dtab-log").hidden = name !== "log";
+  if (name === "log") $("log").scrollTop = $("log").scrollHeight;
+}
+$("menu-btn").onclick = () => openDrawer(true);
+$("drawer-close").onclick = () => openDrawer(false);
+$("scrim").onclick = () => openDrawer(false);
+document.querySelectorAll("#drawer-tabs button").forEach((b) => (b.onclick = () => showDrawerTab(b.dataset.dtab)));
+
+// The remote address bar. PC-to-PC connections arrive in the next update; say so plainly.
+$("remote-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  $("remote-note").hidden = false;
+  clearTimeout($("remote-form").timer);
+  $("remote-form").timer = setTimeout(() => ($("remote-note").hidden = true), 8000);
+});
+
+$("id-info").onclick = (e) => {
+  e.stopPropagation();
+  $("id-popover").hidden = !$("id-popover").hidden;
+};
+document.addEventListener("click", () => ($("id-popover").hidden = true));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { openDrawer(false); closeMenus(); $("id-popover").hidden = true; }
+});
 
 listen("status", (e) => renderStatus(e.payload));
 listen("log", (e) => appendLog(e.payload));

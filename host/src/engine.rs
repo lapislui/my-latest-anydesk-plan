@@ -6,14 +6,18 @@ use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 
+use crate::accounts::{Accounts, Lockout};
 use crate::adapt::Adapter;
+use crate::discovery::{self, Responder, SharedVpns};
+use crate::srp;
 use crate::reach::{self, Guard, RouterPort, RouterState};
+use crate::vpn::{self, Via, Vpn};
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
 use crate::config::{CapturePath, Config, Routes};
@@ -44,15 +48,31 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const REJECT_DELAY: Duration = Duration::from_secs(1);
 /// How often the idle listener checks for commands.
 const IDLE_TICK: Duration = Duration::from_millis(50);
+/// How often the idle host looks for VPNs that were started or stopped.
+const VPN_CHECK: Duration = Duration::from_secs(10);
 /// How long the stream loop waits for a video frame before servicing sound, input and commands.
 const STREAM_TICK: Duration = Duration::from_millis(2);
+
+/// A VPN this PC is on, and where other devices on that VPN reach it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnAddress {
+    pub name: &'static str,
+    /// IP:port.
+    pub address: String,
+    /// A phone can join this VPN; the others only have PC apps.
+    pub phone: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Ready for phones at `address` (LAN IP:port).
-    Listening { address: String, fingerprint: String },
+    Listening { address: String, fingerprint: String, id: String, code: String },
+    /// Someone asks to connect by ID; answer with `Command::AnswerRequest` within 30 s.
+    AccessRequest { id: u32, name: String, peer: String, code: String },
+    /// The request was answered, timed out or the device gave up.
+    AccessRequestClosed { id: u32 },
     /// How the PC can be reached from outside the home Wi-Fi changed.
-    Reach { tailscale: Option<String>, internet: Option<String>, router: String },
+    Reach { vpns: Vec<VpnAddress>, internet: Option<String>, router: String },
     /// A phone can pair by scanning `link` as a QR code, until `expires_in` runs out.
     PairingOpen { link: String, expires_in: Duration },
     PairingClosed,
@@ -78,6 +98,8 @@ pub enum Command {
     Disconnect,
     /// Send this file to the connected phone.
     SendFile(PathBuf),
+    /// Answer to `Event::AccessRequest`. `remember` lets the device back in later without asking.
+    AnswerRequest { id: u32, accept: bool, remember: bool },
     /// End everything; the engine thread exits.
     Stop,
 }
@@ -146,19 +168,51 @@ struct State<'a> {
     port: u16,
     routes: Routes,
     router: Option<RouterPort>,
-    tailscale: Option<String>,
+    /// Every connected VPN (none when VPN connections are off), Tailscale first.
+    vpn_addresses: Vec<VpnAddress>,
+    /// The VPNs other than Tailscale; shared with the find-by-ID responder.
+    vpns: SharedVpns,
+    /// VPNs that already had their chance at a firewall prompt since the start.
+    vpns_asked: Vec<Vpn>,
     guard: Guard,
     pad: PadStatus,
+    lockout: Lockout,
+    requests: u32,
+    /// A Stop arrived while waiting for an Accept click.
+    stop_requested: bool,
 }
 
 impl State<'_> {
-    /// Re-checks Tailscale (it may have been started or stopped) and reports changes.
+    /// Re-checks the VPNs (one may have been started or stopped) and reports changes.
     fn refresh_reach(&mut self) {
-        let ts = if self.routes.tailscale { reach::tailscale_ip().map(|ip| format!("{ip}:{}", self.port)) } else { None };
-        if ts != self.tailscale {
-            self.tailscale = ts;
+        let (addresses, vpns) = find_vpns(self.routes, self.port);
+        *self.vpns.lock().unwrap() = vpns;
+        if addresses != self.vpn_addresses {
+            for v in addresses.iter().filter(|v| !self.vpn_addresses.contains(v)) {
+                let who = if v.phone { "devices" } else { "PCs" };
+                (self.log)(format!("{} found: {who} on your {} network can connect at {}", v.name, v.name, v.address));
+            }
+            self.vpn_addresses = addresses;
             self.report_reach();
         }
+    }
+
+    /// Lets a VPN that was started after Remote Play through the firewall. Asks once per VPN.
+    fn check_vpns(&mut self, cfg: &Config) {
+        self.refresh_reach();
+        let vpns = self.vpns.lock().unwrap().clone();
+        let new: Vec<Vpn> = vpns.iter().filter(|v| !self.vpns_asked.contains(v)).cloned().collect();
+        if !new.is_empty() {
+            self.vpns_asked.extend(new);
+            if !cfg.no_firewall {
+                firewall::ensure(cfg.port, cfg.routes, &vpns, &*self.log);
+            }
+        }
+    }
+
+    /// The VPN address to give phones, if there is one.
+    fn phone_vpn(&self) -> Option<String> {
+        self.vpn_addresses.iter().find(|v| v.phone).map(|v| v.address.clone())
     }
 
     fn internet(&self) -> Option<String> {
@@ -167,7 +221,7 @@ impl State<'_> {
 
     fn report_reach(&self) {
         let router = self.router.as_ref().map(|r| r.state()).unwrap_or(RouterState::Off).describe();
-        (self.sink)(Event::Reach { tailscale: self.tailscale.clone(), internet: self.internet(), router });
+        (self.sink)(Event::Reach { vpns: self.vpn_addresses.clone(), internet: self.internet(), router });
     }
 
     /// Re-checks the controller driver (the user may have just installed it).
@@ -187,14 +241,23 @@ impl State<'_> {
         match PairingWindow::open() {
             Ok(w) => {
                 let internet = self.internet();
-                let lan = self.routes.lan.then(|| self.address.clone());
-                // The QR's main address is the first allowed route that exists.
-                let Some(main) = lan.clone().or_else(|| self.tailscale.clone()).or_else(|| internet.clone()) else {
-                    (self.log)("can't pair: none of the allowed routes is available (turn on home Wi-Fi in settings, or start Tailscale)".into());
+                // Pairing normally happens at home, so the QR's main address is always the home
+                // network one (allowed while the QR shows, whatever the connection mode). The
+                // VPN and internet addresses ride along for the phone to use later.
+                let lan = (!self.address.starts_with("0.0.0.0")).then(|| self.address.clone());
+                let vpn = self.phone_vpn();
+                let Some(main) = lan.or_else(|| vpn.clone()).or_else(|| internet.clone()) else {
+                    (self.log)("can't pair: this PC's network address wasn't found (is it connected to Wi-Fi or a cable?)".into());
                     return;
                 };
-                let ts = if main == self.tailscale.clone().unwrap_or_default() { None } else { self.tailscale.as_deref() };
-                let link = w.link(&main, &self.fingerprint, &host_name(), ts, internet.as_deref());
+                if self.routes.vpn && !self.routes.lan && vpn.is_none() {
+                    (self.log)("pairing: neither Tailscale nor ZeroTier is running on this PC, so the code has no VPN address. Start one, then show the code again".into());
+                }
+                if self.routes.internet && !self.routes.lan && internet.is_none() {
+                    (self.log)("pairing: the router port isn't open, so the code has no internet address yet".into());
+                }
+                let vpn = vpn.filter(|v| *v != main);
+                let link = w.link(&main, &self.fingerprint, &host_name(), vpn.as_deref(), internet.as_deref());
                 self.window = Some(w);
                 (self.sink)(Event::PairingOpen { link, expires_in: pairing::WINDOW });
             }
@@ -219,6 +282,7 @@ impl State<'_> {
         match cmd {
             Command::OpenPairing => self.open_pairing(),
             Command::ClosePairing => self.close_pairing(),
+            Command::AnswerRequest { .. } => {} // the request already ended
             Command::SendFile(p) => {
                 (self.log)(format!("can't send {}: no phone is connected", p.display()));
             }
@@ -242,8 +306,9 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
     let dir = identity::data_dir();
     let id = HostIdentity::load_or_create(&dir).map_err(|e| format!("host identity in {}: {e}", dir.display()))?;
     let tls_cfg = tls::server_config(&id)?;
+    let (_, vpns) = find_vpns(cfg.routes, cfg.port);
     if !cfg.no_firewall {
-        firewall::ensure(cfg.port, cfg.routes, &*log);
+        firewall::ensure(cfg.port, cfg.routes, &vpns, &*log);
     }
 
     let listener = TcpListener::bind(("0.0.0.0", cfg.port))
@@ -260,11 +325,10 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
     let router = match (cfg.routes.internet, local_ip) {
         (true, Some(std::net::IpAddr::V4(v4))) => {
             let s = Arc::clone(sink);
-            let port = cfg.port;
+            let (port, routes) = (cfg.port, cfg.routes);
             Some(RouterPort::start(v4, cfg.port, Arc::clone(&log), move |state| {
-                let tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{port}"));
                 let internet = state.public_address().map(str::to_string);
-                s(Event::Reach { tailscale, internet, router: state.describe() })
+                s(Event::Reach { vpns: find_vpns(routes, port).0, internet, router: state.describe() })
             }))
         }
         _ => None,
@@ -279,18 +343,29 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         port: cfg.port,
         routes: cfg.routes,
         router,
-        tailscale: None,
+        vpn_addresses: Vec::new(),
+        vpns_asked: vpns.clone(),
+        vpns: Arc::new(Mutex::new(vpns)),
         guard: Guard::new(),
         pad: PadStatus::Off,
+        lockout: Lockout::default(),
+        requests: 0,
+        stop_requested: false,
     };
-    sink(Event::Listening { address: st.address.clone(), fingerprint: st.fingerprint.clone() });
+    let pc_id = discovery::pc_id(&st.fingerprint);
+    sink(Event::Listening {
+        address: st.address.clone(),
+        fingerprint: st.fingerprint.clone(),
+        id: pc_id.clone(),
+        code: discovery::check_code(&st.fingerprint),
+    });
+    log(format!("this PC's ID is {}", discovery::pretty_id(&pc_id)));
+    // Answers "where is PC <ID>?" on the home network and the VPNs. Dropped when run() ends.
+    let _finder = Responder::start(cfg.port, pc_id, host_name(), st.fingerprint.clone(), Arc::clone(&st.vpns), Arc::clone(&log));
     log(format!("phones may connect via: {}", cfg.routes));
-    if cfg.routes.tailscale {
-        st.tailscale = reach::tailscale_ip().map(|ip| format!("{ip}:{}", cfg.port));
-        match &st.tailscale {
-            Some(t) => log(format!("Tailscale found: phones on your tailnet can connect at {t}")),
-            None => log("Tailscale is not running on this PC; install it to connect from anywhere without opening router ports".into()),
-        }
+    st.refresh_reach();
+    if cfg.routes.vpn && st.vpn_addresses.is_empty() {
+        log("no VPN is running on this PC; install Tailscale or ZeroTier to connect from anywhere without opening router ports".into());
     }
     st.report_reach();
     log(format!(
@@ -310,6 +385,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         st.open_pairing();
     }
 
+    let mut next_vpn_check = Instant::now() + VPN_CHECK;
     loop {
         match cmds.recv_timeout(IDLE_TICK) {
             Ok(cmd) => {
@@ -321,6 +397,10 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
         st.tick();
+        if Instant::now() >= next_vpn_check {
+            st.check_vpns(cfg);
+            next_vpn_check = Instant::now() + VPN_CHECK;
+        }
 
         let stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -332,36 +412,44 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         };
         let peer_addr = stream.peer_addr().ok();
         let peer = peer_addr.map(|a| a.to_string()).unwrap_or_else(|| "?".into());
+        let mut via = Via::ThisPc;
         if let Some(a) = peer_addr {
             if st.guard.blocked(a.ip(), Instant::now()) {
                 drop(stream); // too many failed attempts from this internet address
                 continue;
             }
-            if let Some(route) = route_refused(a.ip(), cfg.routes) {
-                log(format!("refused connection from {peer}: {route} connections are turned off in settings"));
+            // Look with every VPN in mind, also when VPN connections are off, to refuse them as such.
+            via = Via::of(a.ip(), stream.local_addr().ok().map(|l| l.ip()), &vpn::detect());
+            let pairing_at_home = st.window.as_ref().is_some_and(|w| w.is_open()) && via == Via::Home;
+            if !route_allowed(via, cfg.routes) && !pairing_at_home {
+                log(format!("refused connection from {peer}: {} connections are turned off in settings", via.describe()));
                 drop(stream);
                 continue;
             }
         }
         // Re-read every time: the PC app may have removed a phone.
         let mut devices = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
-        match admit(stream, &tls_cfg, &mut devices, &mut st) {
+        let admitted = admit(stream, &tls_cfg, &mut devices, &mut st, cfg, cmds, &peer);
+        if st.stop_requested {
+            return Ok(());
+        }
+        match admitted {
             Ok((mut ch, name)) => {
                 st.refresh_reach();
                 let internet = st.internet();
-                let info = protocol::host_info(&st.address, st.tailscale.as_deref(), internet.as_deref(), &cfg.routes.code());
+                let phone_vpns: Vec<_> = st.vpn_addresses.iter().filter(|v| v.phone).map(|v| (v.address.clone(), v.name)).collect();
+                let info = protocol::host_info(&st.address, &phone_vpns, internet.as_deref(), &cfg.routes.code(), &discovery::pc_id(&st.fingerprint));
                 if ch.send(&protocol::encode_message(protocol::TYPE_HOST_INFO, 0, &info)).is_err() {
                     continue;
                 }
-                let remote = peer_addr.is_some_and(|a| !reach::is_private(a.ip()) || reach::is_tailscale(a.ip()));
-                let how = match peer_addr.map(|a| a.ip()) {
-                    Some(ip) if reach::is_tailscale(ip) => " over Tailscale",
-                    Some(ip) if !reach::is_private(ip) => " over the internet",
-                    _ => "",
+                let how = match via {
+                    Via::ThisPc | Via::Home => String::new(),
+                    Via::Internet => " over the internet".into(),
+                    _ => format!(" over {}", via.describe()),
                 };
                 st.check_gamepad(cfg);
                 sink(Event::Connected { name: name.clone(), peer: format!("{peer}{how}") });
-                let end = serve(ch, cfg, &mut st, cmds, remote);
+                let end = serve(ch, cfg, &mut st, cmds, via.is_remote());
                 let error = end.as_ref().err().cloned();
                 sink(Event::Disconnected { name, error });
                 if let Ok(SessionEnd::Stop) = end {
@@ -384,6 +472,9 @@ fn admit(
     tls_cfg: &Arc<ServerConfig>,
     devices: &mut PairedDevices,
     st: &mut State,
+    cfg: &Config,
+    cmds: &Receiver<Command>,
+    peer: &str,
 ) -> Result<(TlsChannel, String), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -391,15 +482,21 @@ fn admit(
     stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
     let mut ch = TlsChannel::accept(stream, Arc::clone(tls_cfg)).map_err(|e| format!("TLS handshake failed: {e}"))?;
 
-    let (status, name) = read_hello(&mut ch, devices, st)?;
-    ch.send(&protocol::reply(status)).map_err(|e| format!("reply failed: {e}"))?;
+    let (status, name, extra) = read_hello(&mut ch, devices, st, cfg, cmds, peer)?;
+    let mut reply = protocol::reply(status);
+    reply.extend_from_slice(&extra);
+    ch.send(&reply).map_err(|e| format!("reply failed: {e}"))?;
     if status != protocol::STATUS_OK {
         ch.close();
         thread::sleep(REJECT_DELAY);
         let why = match status {
             protocol::STATUS_UNKNOWN_DEVICE => "not a paired phone (open pairing to add it)",
             protocol::STATUS_NOT_PAIRING => "tried to pair, but pairing is closed",
-            protocol::STATUS_BAD_CODE => "wrong or expired pairing code",
+            protocol::STATUS_BAD_CODE => "wrong pairing code, PIN or password",
+            protocol::STATUS_DECLINED => "request declined on this PC",
+            protocol::STATUS_NO_ANSWER => "nobody accepted the request within 30 s",
+            protocol::STATUS_LOCKED => "account locked for 15 minutes after too many wrong PINs or passwords",
+            protocol::STATUS_OFF => "that way of connecting is turned off in settings",
             _ => "malformed request (is the phone app up to date?)",
         };
         return Err(why.into());
@@ -408,53 +505,207 @@ fn admit(
     Ok((ch, name))
 }
 
-fn read_hello(ch: &mut TlsChannel, devices: &mut PairedDevices, st: &mut State) -> Result<(u8, String), String> {
+/// How long the PC waits for someone to click Accept.
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
+
+type Hello = (u8, String, Vec<u8>);
+
+fn read_name(ch: &mut TlsChannel) -> Result<Option<String>, String> {
+    let mut len = [0u8; 1];
+    ch.read_exact(&mut len).map_err(|e| format!("hello: {e}"))?;
+    if len[0] as usize > protocol::MAX_NAME_LEN {
+        return Ok(None);
+    }
+    let mut name = vec![0u8; len[0] as usize];
+    ch.read_exact(&mut name).map_err(|e| format!("hello: {e}"))?;
+    Ok(Some(String::from_utf8_lossy(&name).to_string()))
+}
+
+fn fail(status: u8) -> Result<Hello, String> {
+    Ok((status, String::new(), Vec::new()))
+}
+
+fn read_hello(
+    ch: &mut TlsChannel,
+    devices: &mut PairedDevices,
+    st: &mut State,
+    cfg: &Config,
+    cmds: &Receiver<Command>,
+    peer: &str,
+) -> Result<Hello, String> {
     let io = |e: io::Error| format!("hello: {e}");
     let mut head = [0u8; 5];
     ch.read_exact(&mut head).map_err(io)?;
     if &head[..4] != protocol::MAGIC {
-        return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+        return fail(protocol::STATUS_BAD_REQUEST);
     }
     match head[4] {
         protocol::HELLO_AUTH => {
             let mut token = [0u8; protocol::TOKEN_LEN];
             ch.read_exact(&mut token).map_err(io)?;
             Ok(match devices.find(&token) {
-                Some(name) => (protocol::STATUS_OK, name.to_string()),
-                None => (protocol::STATUS_UNKNOWN_DEVICE, String::new()),
+                Some(name) => (protocol::STATUS_OK, name.to_string(), Vec::new()),
+                None => (protocol::STATUS_UNKNOWN_DEVICE, String::new(), Vec::new()),
             })
         }
         protocol::HELLO_PAIR => {
             let mut secret = [0u8; protocol::SECRET_LEN];
             let mut token = [0u8; protocol::TOKEN_LEN];
-            let mut len = [0u8; 1];
             ch.read_exact(&mut secret).map_err(io)?;
             ch.read_exact(&mut token).map_err(io)?;
-            ch.read_exact(&mut len).map_err(io)?;
-            if len[0] as usize > protocol::MAX_NAME_LEN {
-                return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
-            }
-            let mut name = vec![0u8; len[0] as usize];
-            ch.read_exact(&mut name).map_err(io)?;
-            let name = String::from_utf8_lossy(&name).to_string();
+            let Some(name) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
 
             let Some(w) = st.window.as_ref().filter(|w| w.is_open()) else {
-                return Ok((protocol::STATUS_NOT_PAIRING, String::new()));
+                return fail(protocol::STATUS_NOT_PAIRING);
             };
             if !w.matches(&secret) {
-                return Ok((protocol::STATUS_BAD_CODE, String::new()));
+                return fail(protocol::STATUS_BAD_CODE);
             }
             if token.iter().all(|b| *b == 0) {
-                return Ok((protocol::STATUS_BAD_REQUEST, String::new()));
+                return fail(protocol::STATUS_BAD_REQUEST);
             }
             devices.add(&token, &name).map_err(|e| format!("could not save paired phone: {e}"))?;
             let saved = devices.names().last().cloned().unwrap_or(name);
             (st.sink)(Event::Paired { name: saved.clone() });
             st.close_pairing(); // single use
-            Ok((protocol::STATUS_OK, saved))
+            Ok((protocol::STATUS_OK, saved, Vec::new()))
         }
-        _ => Ok((protocol::STATUS_BAD_REQUEST, String::new())),
+        protocol::HELLO_REQUEST => {
+            let mut token = [0u8; protocol::TOKEN_LEN];
+            ch.read_exact(&mut token).map_err(io)?;
+            let Some(name) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
+            if cfg.no_requests {
+                return fail(protocol::STATUS_OFF);
+            }
+            if token.iter().all(|b| *b == 0) {
+                return fail(protocol::STATUS_BAD_REQUEST);
+            }
+            let name = clean_name(&name);
+            st.requests = st.requests.wrapping_add(1);
+            let id = st.requests;
+            (st.log)(format!("{name} ({peer}) asks to connect; waiting for Accept on this PC"));
+            (st.sink)(Event::AccessRequest {
+                id,
+                name: name.clone(),
+                peer: peer.to_string(),
+                code: discovery::check_code(&st.fingerprint),
+            });
+            let answer = wait_for_answer(id, st, cmds);
+            (st.sink)(Event::AccessRequestClosed { id });
+            match answer {
+                Some((true, remember)) => {
+                    if remember {
+                        devices.add(&token, &name).map_err(|e| format!("could not save device: {e}"))?;
+                        (st.sink)(Event::Paired { name: name.clone() });
+                    }
+                    Ok((protocol::STATUS_OK, name, Vec::new()))
+                }
+                Some((false, _)) => fail(protocol::STATUS_DECLINED),
+                None => fail(protocol::STATUS_NO_ANSWER),
+            }
+        }
+        protocol::HELLO_LOGIN => {
+            let Some(user) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
+            let mut public_a = [0u8; srp::LEN];
+            let mut token = [0u8; protocol::TOKEN_LEN];
+            ch.read_exact(&mut public_a).map_err(io)?;
+            ch.read_exact(&mut token).map_err(io)?;
+            let Some(name) = read_name(ch)? else { return fail(protocol::STATUS_BAD_REQUEST) };
+            if cfg.no_accounts {
+                return fail(protocol::STATUS_OFF);
+            }
+            if token.iter().all(|b| *b == 0) {
+                return fail(protocol::STATUS_BAD_REQUEST);
+            }
+            let now = Instant::now();
+            if st.lockout.locked(&user, now) {
+                return fail(protocol::STATUS_LOCKED);
+            }
+            let accounts = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string())?;
+            // Unknown usernames get a made-up salt and verifier, so the answer looks the same and
+            // nobody can find out which usernames exist.
+            let (salt, verifier, known) = match accounts.find(&user) {
+                Some(a) => (a.salt(), a.verifier(), true),
+                None => {
+                    let fake_salt = ring::digest::digest(&ring::digest::SHA256, format!("{}:{}", st.fingerprint, user.to_lowercase()).as_bytes());
+                    let salt = fake_salt.as_ref()[..srp::SALT_LEN].to_vec();
+                    let v = srp::verifier(&user, &hex_str(&srp::random_bytes::<16>()), &salt);
+                    (salt, v.to_vec(), false)
+                }
+            };
+            let server = srp::Server::new(&verifier);
+            let mut step = protocol::reply(protocol::STATUS_CONTINUE);
+            step.extend_from_slice(&salt);
+            step.extend_from_slice(&server.public_b);
+            ch.send(&step).map_err(|e| format!("login: {e}"))?;
+            let mut m1 = [0u8; 32];
+            ch.read_exact(&mut m1).map_err(io)?;
+            let fp = fingerprint_bytes(&st.fingerprint);
+            match server.verify(&public_a, &m1, &fp).filter(|_| known) {
+                Some(m2) => {
+                    st.lockout.succeeded(&user);
+                    let account = accounts.find(&user).map(|a| a.user.clone()).unwrap_or_else(|| user.trim().to_string());
+                    let label = format!("{} ({account})", clean_name(&name));
+                    devices.add(&token, &label).map_err(|e| format!("could not save device: {e}"))?;
+                    (st.sink)(Event::Paired { name: label.clone() });
+                    (st.log)(format!("{label} logged in with the account's {}", if accounts.find(&user).map(|a| a.kind) == Some(crate::accounts::Kind::Pin) { "PIN" } else { "password" }));
+                    Ok((protocol::STATUS_OK, label, m2.to_vec()))
+                }
+                None => {
+                    st.lockout.failed(&user, now);
+                    fail(protocol::STATUS_BAD_CODE)
+                }
+            }
+        }
+        _ => fail(protocol::STATUS_BAD_REQUEST),
     }
+}
+
+/// Waits for the PC user's Accept / Decline. None = no answer in time.
+fn wait_for_answer(id: u32, st: &mut State, cmds: &Receiver<Command>) -> Option<(bool, bool)> {
+    let until = Instant::now() + REQUEST_WAIT;
+    while Instant::now() < until {
+        match cmds.recv_timeout(Duration::from_millis(100)) {
+            Ok(Command::AnswerRequest { id: answered, accept, remember }) if answered == id => {
+                return Some((accept, remember));
+            }
+            Ok(Command::Stop) => {
+                st.stop_requested = true;
+                return Some((false, false));
+            }
+            Ok(other) => {
+                st.command(other);
+            }
+            Err(RecvTimeoutError::Timeout) => st.tick(),
+            Err(RecvTimeoutError::Disconnected) => {
+                st.stop_requested = true;
+                return Some((false, false));
+            }
+        }
+    }
+    None
+}
+
+fn clean_name(name: &str) -> String {
+    let c: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let c = c.trim().to_string();
+    if c.is_empty() {
+        "device".into()
+    } else {
+        c
+    }
+}
+
+fn fingerprint_bytes(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2).unwrap_or("00"), 16).unwrap_or(0);
+    }
+    out
+}
+
+fn hex_str(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>, remote: bool) -> Result<SessionEnd, String> {
@@ -849,18 +1100,25 @@ fn now_us(epoch: Instant) -> u64 {
     epoch.elapsed().as_micros() as u64
 }
 
-/// Which disallowed route `ip` came through, if any.
-fn route_refused(ip: std::net::IpAddr, routes: Routes) -> Option<&'static str> {
-    if ip.is_loopback() {
-        return None;
+fn route_allowed(via: Via, routes: Routes) -> bool {
+    match via {
+        Via::ThisPc => true,
+        Via::Home => routes.lan,
+        Via::Tailscale | Via::Vpn(_) => routes.vpn,
+        Via::Internet => routes.internet,
     }
-    if reach::is_tailscale(ip) {
-        return (!routes.tailscale).then_some("Tailscale");
+}
+
+/// The VPNs in use: every one with its address for display (Tailscale first), and the ones other
+/// than Tailscale. Both empty when VPN connections are off.
+fn find_vpns(routes: Routes, port: u16) -> (Vec<VpnAddress>, Vec<Vpn>) {
+    if !routes.vpn {
+        return (Vec::new(), Vec::new());
     }
-    if reach::is_private(ip) {
-        return (!routes.lan).then_some("home Wi-Fi");
-    }
-    (!routes.internet).then_some("internet")
+    let vpns = vpn::detect();
+    let tailscale = reach::tailscale_ip().map(|ip| VpnAddress { name: "Tailscale", address: format!("{ip}:{port}"), phone: true });
+    let others = vpns.iter().map(|v| VpnAddress { name: v.name, address: format!("{}:{port}", v.ip), phone: v.phone });
+    (tailscale.into_iter().chain(others).collect(), vpns)
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -915,13 +1173,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn routes_are_enforced_by_source_address() {
-        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-        let only_ts = Routes { lan: false, tailscale: true, internet: false };
-        assert_eq!(route_refused(ip("192.168.1.3"), only_ts), Some("home Wi-Fi"));
-        assert_eq!(route_refused(ip("100.97.1.2"), only_ts), None);
-        assert_eq!(route_refused(ip("49.36.1.1"), only_ts), Some("internet"));
-        assert_eq!(route_refused(ip("127.0.0.1"), only_ts), None);
-        assert_eq!(route_refused(ip("49.36.1.1"), Routes::default()), None);
+    fn routes_are_enforced() {
+        let only_vpn = Routes { lan: false, vpn: true, internet: false };
+        assert!(!route_allowed(Via::Home, only_vpn));
+        assert!(route_allowed(Via::Tailscale, only_vpn));
+        assert!(route_allowed(Via::Vpn("ZeroTier"), only_vpn));
+        assert!(!route_allowed(Via::Internet, only_vpn));
+        assert!(route_allowed(Via::ThisPc, only_vpn));
+        let no_vpn = Routes { vpn: false, ..Routes::default() };
+        assert!(!route_allowed(Via::Vpn("Radmin VPN"), no_vpn) && !route_allowed(Via::Tailscale, no_vpn));
+        assert!(route_allowed(Via::Internet, no_vpn));
+        assert_eq!(find_vpns(no_vpn, 47900), (vec![], vec![]));
     }
 }

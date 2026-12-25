@@ -56,26 +56,27 @@ impl Codec {
 pub struct Routes {
     /// Same home network (Wi-Fi/LAN).
     pub lan: bool,
-    /// Through Tailscale (100.64.0.0/10).
-    pub tailscale: bool,
+    /// Through a VPN the user runs on both devices: Tailscale, ZeroTier or Radmin VPN.
+    pub vpn: bool,
     /// From the internet through a router port (UPnP).
     pub internet: bool,
 }
 
 impl Default for Routes {
     fn default() -> Self {
-        Routes { lan: true, tailscale: true, internet: true }
+        Routes { lan: true, vpn: true, internet: true }
     }
 }
 
 impl Routes {
-    /// Short code: letters l, t, i for the enabled routes (e.g. "lt").
+    /// Short code: letters l, t (any VPN; it began as Tailscale only), i for the
+    /// enabled routes (e.g. "lt").
     pub fn code(&self) -> String {
         let mut s = String::new();
         if self.lan {
             s.push('l');
         }
-        if self.tailscale {
+        if self.vpn {
             s.push('t');
         }
         if self.internet {
@@ -85,23 +86,23 @@ impl Routes {
     }
 
     pub fn from_code(code: &str) -> Routes {
-        Routes { lan: code.contains('l'), tailscale: code.contains('t'), internet: code.contains('i') }
+        Routes { lan: code.contains('l'), vpn: code.contains('t'), internet: code.contains('i') }
     }
 
     pub fn any(&self) -> bool {
-        self.lan || self.tailscale || self.internet
+        self.lan || self.vpn || self.internet
     }
 
-    /// Windows Firewall RemoteAddress list for these routes.
+    /// Windows Firewall RemoteAddress list for these routes. The home network is always let
+    /// through the firewall because pairing happens at home; the host itself refuses home-network
+    /// phones in other modes unless the pairing QR code is showing. VPNs other than Tailscale get
+    /// rules of their own (see `firewall`).
     pub fn firewall_remote(&self) -> String {
         if self.internet {
             return "Any".into();
         }
-        let mut parts = Vec::new();
-        if self.lan {
-            parts.push("LocalSubnet");
-        }
-        if self.tailscale {
+        let mut parts = vec!["LocalSubnet"];
+        if self.vpn {
             parts.push("100.64.0.0/10");
             parts.push("fd7a:115c:a1e0::/48");
         }
@@ -115,8 +116,8 @@ impl fmt::Display for Routes {
         if self.lan {
             names.push("home Wi-Fi");
         }
-        if self.tailscale {
-            names.push("Tailscale");
+        if self.vpn {
+            names.push("VPN");
         }
         if self.internet {
             names.push("internet");
@@ -136,6 +137,10 @@ pub struct Config {
     pub codec: Codec,
     /// Don't create virtual game controllers for the phone's gamepad.
     pub no_gamepad: bool,
+    /// Refuse "connect by ID" requests that need someone to click Accept on the PC.
+    pub no_requests: bool,
+    /// Refuse logins with an account's PIN or password (unattended access).
+    pub no_accounts: bool,
     /// Open a 5-minute pairing window and show the QR code.
     pub pair: bool,
     /// Forget every paired phone, then exit.
@@ -165,6 +170,8 @@ impl Default for Config {
             path: CapturePath::Auto,
             codec: Codec::H264,
             no_gamepad: false,
+            no_requests: false,
+            no_accounts: false,
             pair: false,
             unpair_all: false,
             setup_firewall: false,
@@ -198,8 +205,10 @@ OPTIONS:
     --no-input          View only: ignore mouse and keyboard from the phone
     --no-clipboard      Don't sync the clipboard
     --no-gamepad        Don't create virtual Xbox controllers for the phone
+    --no-requests       Refuse connection requests that need Accept on the PC
+    --no-accounts       Refuse PIN / password logins (unattended access)
     --no-lan            Refuse phones on the home network
-    --no-tailscale      Refuse phones connecting through Tailscale
+    --no-vpn            Refuse devices connecting through Tailscale, ZeroTier or Radmin VPN
     --no-internet       Don't open a router port; refuse phones from the internet
     -h, --help          Show this help
 ";
@@ -217,8 +226,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
             "--no-input" => { cfg.no_input = true; continue; }
             "--no-clipboard" => { cfg.no_clipboard = true; continue; }
             "--no-gamepad" => { cfg.no_gamepad = true; continue; }
+            "--no-requests" => { cfg.no_requests = true; continue; }
+            "--no-accounts" => { cfg.no_accounts = true; continue; }
             "--no-lan" => { cfg.routes.lan = false; continue; }
-            "--no-tailscale" => { cfg.routes.tailscale = false; continue; }
+            "--no-vpn" | "--no-tailscale" => { cfg.routes.vpn = false; continue; }
             "--no-internet" | "--no-router-port" => { cfg.routes.internet = false; continue; }
             _ => {}
         }
@@ -245,7 +256,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Config, Str
         }
     }
     if !cfg.routes.any() {
-        return Err("at least one connection route (home Wi-Fi, Tailscale or internet) must be on".into());
+        return Err("at least one connection route (home Wi-Fi, VPN or internet) must be on".into());
     }
     Ok(cfg)
 }
@@ -300,13 +311,14 @@ mod tests {
     #[test]
     fn routes() {
         let c = parse(&["--no-internet"]).unwrap();
-        assert_eq!(c.routes, Routes { lan: true, tailscale: true, internet: false });
+        assert_eq!(c.routes, Routes { lan: true, vpn: true, internet: false });
         assert_eq!(c.routes.code(), "lt");
         assert_eq!(c.routes.firewall_remote(), "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48");
-        assert_eq!(Routes::from_code("t").firewall_remote(), "100.64.0.0/10,fd7a:115c:a1e0::/48");
+        assert_eq!(Routes::from_code("t").firewall_remote(), "LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48");
         assert_eq!(Routes::default().firewall_remote(), "Any");
         assert_eq!(parse(&["--firewall-scope", "l"]).unwrap().routes, Routes::from_code("l"));
-        assert!(parse(&["--no-lan", "--no-tailscale", "--no-internet"]).is_err());
+        assert!(!parse(&["--no-tailscale"]).unwrap().routes.vpn); // old name
+        assert!(parse(&["--no-lan", "--no-vpn", "--no-internet"]).is_err());
     }
 
     #[test]

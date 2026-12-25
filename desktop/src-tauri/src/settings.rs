@@ -24,8 +24,9 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// Allow phones on the same home network.
     pub allow_lan: bool,
-    /// Allow phones through Tailscale.
-    pub allow_tailscale: bool,
+    /// Allow devices through a VPN: Tailscale, ZeroTier or Radmin VPN.
+    #[serde(alias = "allow_tailscale")]
+    pub allow_vpn: bool,
     /// Open a router port (UPnP) and allow phones from the internet.
     #[serde(alias = "router_port")]
     pub allow_internet: bool,
@@ -33,6 +34,10 @@ pub struct Settings {
     pub codec: String,
     /// Let the phone act as an Xbox controller (needs the ViGEmBus driver).
     pub gamepad: bool,
+    /// Allow "connect by ID" requests that someone accepts on this PC.
+    pub allow_requests: bool,
+    /// Allow logins with an account's PIN or password (unattended access).
+    pub allow_accounts: bool,
 }
 
 impl Default for Settings {
@@ -50,10 +55,12 @@ impl Default for Settings {
             clipboard: true,
             start_with_windows: true,
             allow_lan: true,
-            allow_tailscale: true,
+            allow_vpn: true,
             allow_internet: true,
             codec: c.codec.name().into(),
             gamepad: true,
+            allow_requests: true,
+            allow_accounts: true,
         }
     }
 }
@@ -100,9 +107,11 @@ impl Settings {
             (!self.control, "--no-input"),
             (!self.clipboard, "--no-clipboard"),
             (!self.allow_lan, "--no-lan"),
-            (!self.allow_tailscale, "--no-tailscale"),
+            (!self.allow_vpn, "--no-vpn"),
             (!self.allow_internet, "--no-internet"),
             (!self.gamepad, "--no-gamepad"),
+            (!self.allow_requests, "--no-requests"),
+            (!self.allow_accounts, "--no-accounts"),
         ] {
             if off {
                 args.push(flag.into());
@@ -129,10 +138,10 @@ mod tests {
         let s = Settings { sound: false, control: false, fps: 30, ffmpeg: " C:\\ff\\ffmpeg.exe ".into(), ..Settings::default() };
         let c = s.to_config().unwrap();
         assert!(c.no_audio && c.no_input && !c.no_clipboard);
-        assert!(c.routes.lan && c.routes.tailscale && c.routes.internet);
-        let ts_only = Settings { allow_lan: false, allow_internet: false, ..Settings::default() }.to_config().unwrap();
-        assert_eq!(ts_only.routes.code(), "t");
-        assert!(Settings { allow_lan: false, allow_tailscale: false, allow_internet: false, ..Settings::default() }.to_config().is_err());
+        assert!(c.routes.lan && c.routes.vpn && c.routes.internet);
+        let vpn_only = Settings { allow_lan: false, allow_internet: false, ..Settings::default() }.to_config().unwrap();
+        assert_eq!(vpn_only.routes.code(), "t");
+        assert!(Settings { allow_lan: false, allow_vpn: false, allow_internet: false, ..Settings::default() }.to_config().is_err());
         assert_eq!(c.fps, 30);
         assert_eq!(c.ffmpeg, "C:\\ff\\ffmpeg.exe");
         assert!(Settings { fps: 0, ..Settings::default() }.to_config().is_err());
@@ -152,5 +161,8 @@ mod tests {
         // Settings saved by the previous version keep their router-port choice.
         let old: Settings = serde_json::from_str(r#"{"router_port": false}"#).unwrap();
         assert!(!old.allow_internet && old.allow_lan);
+        // And their Tailscale choice.
+        let old: Settings = serde_json::from_str(r#"{"allow_tailscale": false}"#).unwrap();
+        assert!(!old.allow_vpn);
     }
 }

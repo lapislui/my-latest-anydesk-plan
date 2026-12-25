@@ -5,21 +5,41 @@
 //! That elevated copy removes any older rule on our port and adds one scoped to:
 //!   this program only, TCP on our port, Private networks only, and remote addresses limited to
 //!   the home network and Tailscale, or (when the router port is on) any address.
+//!
+//! Windows usually files ZeroTier and Radmin VPN networks under Public, where that rule doesn't
+//! apply. Making them Private would open the PC's other shares to everyone on the VPN, so each
+//! connected VPN gets its own rule instead: any profile, but only this program and port, only
+//! at the PC's address on that VPN, and only from that VPN's address range.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const RULE_NAME: &str = "Remote Play host";
+/// Second rule: UDP on the same port, home network and Tailscale only, so phones can find
+/// this PC by its ID.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const FIND_RULE_NAME: &str = "Remote Play host (find by ID)";
+
+/// Rules for VPNs other than Tailscale, one TCP and one UDP (find by ID) per VPN network.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const VPN_RULE_NAME: &str = "Remote Play host (VPN)";
 
 use crate::config::Routes;
+use crate::vpn::{self, Vpn};
 
 /// Marker stored in the rule's description so we can tell which routes it allows.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn scope_tag(routes: Routes) -> String {
-    format!("rph-routes:{}", routes.code())
+    format!("rph-routes3:{}", routes.code())
+}
+
+/// Marker in a VPN rule's description: which VPN network it is for.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vpn_tag(v: &Vpn) -> String {
+    format!("rph-vpn:{}:{}:{}", v.name, v.ip, v.subnet())
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{scope_tag, Routes, RULE_NAME};
+    use super::{scope_tag, vpn_tag, Routes, Vpn, FIND_RULE_NAME, RULE_NAME, VPN_RULE_NAME};
     use std::process::{Command, Stdio};
 
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
@@ -43,15 +63,24 @@ mod imp {
             .map_err(|e| format!("cannot find own path: {e}"))
     }
 
-    /// True if our rule exists, is enabled, and points at this exe and port.
-    pub fn rule_ok(port: u16, routes: Routes) -> bool {
+    /// True if our rule exists, is enabled, and points at this exe and port, and every VPN in
+    /// `vpns` has its rules. (All rules are always written together, for the same exe and port.)
+    pub fn rule_ok(port: u16, routes: Routes, vpns: &[Vpn]) -> bool {
         let Ok(exe) = exe_path() else { return false };
+        let vpn_checks: String = vpns
+            .iter()
+            .map(|v| format!("if (@($v | Where-Object {{ $_ -eq {} }}).Count -lt 2) {{ exit 1 }}; ", ps_quote(&vpn_tag(v))))
+            .collect();
         let script = format!(
             "$r = Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }}; \
              if (-not $r -or @($r).Count -ne 1 -or $r.Description -ne '{tag}') {{ exit 1 }}; \
              $app = ($r | Get-NetFirewallApplicationFilter).Program; \
              $port = ($r | Get-NetFirewallPortFilter).LocalPort; \
+             $f = Get-NetFirewallRule -DisplayName {find} -ErrorAction SilentlyContinue; if (-not $f) {{ exit 1 }}; \
+             $v = @(Get-NetFirewallRule -DisplayName {vpn} -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }} | ForEach-Object {{ $_.Description }}); {vpn_checks}\
              if ($app -ieq {exe} -and \"$port\" -eq '{port}') {{ exit 0 }} else {{ exit 1 }}",
+            find = ps_quote(FIND_RULE_NAME),
+            vpn = ps_quote(VPN_RULE_NAME),
             name = ps_quote(RULE_NAME),
             exe = ps_quote(&exe),
             tag = scope_tag(routes),
@@ -60,8 +89,23 @@ mod imp {
     }
 
     /// Runs elevated: replaces any rule on our port with the scoped one.
-    pub fn install(port: u16, routes: Routes) -> Result<(), String> {
+    pub fn install(port: u16, routes: Routes, vpns: &[Vpn]) -> Result<(), String> {
         let exe = exe_path()?;
+        let vpn_rules: String = vpns
+            .iter()
+            .flat_map(|v| ["TCP", "UDP"].map(|protocol| (v, protocol)))
+            .map(|(v, protocol)| {
+                format!(
+                    "; New-NetFirewallRule -DisplayName {name} -Direction Inbound -Action Allow -Protocol {protocol} -LocalPort {port} \
+                       -Program {exe} -Profile Any -LocalAddress {ip} -RemoteAddress {subnet} -Description {tag} | Out-Null",
+                    name = ps_quote(VPN_RULE_NAME),
+                    exe = ps_quote(&exe),
+                    ip = v.ip,
+                    subnet = v.subnet(),
+                    tag = ps_quote(&vpn_tag(v)),
+                )
+            })
+            .collect();
         // Only the address ranges of the routes the user allowed.
         let remote = routes.firewall_remote();
         let script = format!(
@@ -69,8 +113,13 @@ mod imp {
              Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
              Get-NetFirewallPortFilter -Protocol TCP | Where-Object {{ $_.LocalPort -eq '{port}' }} | Get-NetFirewallRule | Remove-NetFirewallRule; \
              New-NetFirewallRule -DisplayName {name} -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} \
-               -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null",
+               -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null; \
+             Get-NetFirewallRule -DisplayName {find},{vpn} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
+             New-NetFirewallRule -DisplayName {find} -Direction Inbound -Action Allow -Protocol UDP -LocalPort {port} \
+               -Program {exe} -Profile Private -RemoteAddress LocalSubnet,100.64.0.0/10,fd7a:115c:a1e0::/48 | Out-Null{vpn_rules}",
             name = ps_quote(RULE_NAME),
+            vpn = ps_quote(VPN_RULE_NAME),
+            find = ps_quote(FIND_RULE_NAME),
             exe = ps_quote(&exe),
             tag = scope_tag(routes),
         );
@@ -98,14 +147,15 @@ mod imp {
         }
     }
 
-    /// Names of connected networks Windows treats as Public (our rule does not apply there).
-    pub fn public_networks() -> Vec<String> {
-        let script = "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' } | ForEach-Object { $_.Name }";
+    /// (Adapter, network name) of connected networks Windows treats as Public (our main rule does
+    /// not apply there).
+    pub fn public_networks() -> Vec<(String, String)> {
+        let script = "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' } | ForEach-Object { $_.InterfaceAlias + \"`t\" + $_.Name }";
         match powershell(script) {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
+                .filter_map(|l| l.trim().split_once('\t'))
+                .map(|(adapter, name)| (adapter.to_string(), name.to_string()))
                 .collect(),
             _ => Vec::new(),
         }
@@ -114,39 +164,76 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::Routes;
-    pub fn rule_ok(_port: u16, _routes: Routes) -> bool {
+    use super::{Routes, Vpn};
+    pub fn rule_ok(_port: u16, _routes: Routes, _vpns: &[Vpn]) -> bool {
         true
     }
-    pub fn install(_port: u16, _routes: Routes) -> Result<(), String> {
+    pub fn install(_port: u16, _routes: Routes, _vpns: &[Vpn]) -> Result<(), String> {
         Err("firewall setup is only needed on Windows".into())
     }
     pub fn request_install(_port: u16, _routes: Routes) -> Result<(), String> {
         Ok(())
     }
-    pub fn public_networks() -> Vec<String> {
+    pub fn public_networks() -> Vec<(String, String)> {
         Vec::new()
     }
 }
 
-pub use imp::install;
+/// Runs in the elevated copy: writes the rules for the chosen routes and the VPNs in use.
+pub fn install(port: u16, routes: Routes) -> Result<(), String> {
+    let vpns = if routes.vpn { vpn::detect() } else { Vec::new() };
+    imp::install(port, routes, &vpns)
+}
 
-/// Called on normal startup. Never fatal: reports what to do through `log` if something is off.
-pub fn ensure(port: u16, routes: Routes, log: &dyn Fn(String)) {
-    if !imp::rule_ok(port, routes) {
+/// Called on startup and when a VPN appears. Never fatal: reports what to do through `log` if
+/// something is off.
+pub fn ensure(port: u16, routes: Routes, vpns: &[Vpn], log: &dyn Fn(String)) {
+    if !imp::rule_ok(port, routes, vpns) {
         log("updating the firewall rule: click Yes on the Windows prompt".into());
         match imp::request_install(port, routes) {
-            Ok(()) if imp::rule_ok(port, routes) => {
-                log(format!("firewall rule set: this program only, Private networks, allowing {routes}"))
+            Ok(()) if imp::rule_ok(port, routes, vpns) => {
+                log(format!("firewall rule set: this program only, Private networks, allowing {routes}"));
+                for v in vpns {
+                    log(format!("firewall rule set for {}: this program only, from {}", v.name, v.subnet()));
+                }
             }
             Ok(()) => log("warning: firewall rule could not be confirmed; if the phone cannot connect, restart Remote Play".into()),
             Err(e) => log(format!("warning: firewall rule not added ({e}); the phone may not be able to connect. Restart Remote Play to try again")),
         }
     }
-    for name in imp::public_networks() {
+    for (adapter, name) in imp::public_networks() {
+        if vpns.iter().any(|v| v.adapter == adapter) {
+            continue; // has a rule of its own that covers Public
+        }
         log(format!(
             "warning: Windows treats network '{name}' as Public, so the phone cannot connect over it. \
              Fix: Settings > Network & internet > Wi-Fi > {name} > Network profile type > Private"
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Writes real firewall rules, so it only runs on GitHub's (elevated, throw-away) machines.
+    #[test]
+    fn writes_and_recognises_vpn_rules() {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        let vpn = |name, ip: &str, prefix| Vpn { name, phone: false, ip: ip.parse().unwrap(), prefix, adapter: name.into() };
+        let zerotier = vpn("ZeroTier", "10.147.17.5", 24);
+        let radmin = vpn("Radmin VPN", "26.10.20.30", 8);
+        let routes = Routes::from_code("lt");
+        imp::install(47955, routes, std::slice::from_ref(&zerotier)).unwrap();
+        assert!(imp::rule_ok(47955, routes, &[]));
+        assert!(imp::rule_ok(47955, routes, std::slice::from_ref(&zerotier)));
+        assert!(!imp::rule_ok(47955, routes, &[zerotier.clone(), radmin.clone()]));
+        imp::install(47955, routes, &[zerotier.clone(), radmin.clone()]).unwrap();
+        assert!(imp::rule_ok(47955, routes, &[zerotier.clone(), radmin]));
+        // Turning VPN connections off removes the VPN rules.
+        imp::install(47955, Routes::from_code("l"), &[]).unwrap();
+        assert!(!imp::rule_ok(47955, Routes::from_code("l"), &[zerotier]));
     }
 }

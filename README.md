@@ -16,7 +16,7 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 1. Phase 1: LAN video proof (done)
 2. Phase 1.5: security: QR pairing, pinned TLS 1.3, automatic firewall rule (done)
 3. Phase 2: control from the phone (touch, keyboard, mouse), PC sound, shared clipboard, PC app (done)
-4. Phase 3: away from home: Tailscale + router port (UPnP) routes, route switches, adaptive bitrate, brute-force guard, Opus audio (built, testing)
+4. Phase 3: away from home: VPN (Tailscale, ZeroTier, Radmin VPN) + router port (UPnP) routes, route switches, adaptive bitrate, brute-force guard, Opus audio (built, testing)
 5. Phase 4: game mode: virtual Xbox 360 controllers (ViGEmBus), on-screen gamepad and Bluetooth controllers on the phone, H.265 option (built, testing)
 6. Phase 5: game library: Steam and Epic scan, games added by hand, cover art on the phone, start from the phone (built, testing)
 7. Phase 6: polish: file transfer both ways, monitor switching from the phone (built, testing)
@@ -44,13 +44,16 @@ Everything between the PC and the phone is encrypted with TLS 1.3, and the PC on
 
 ### Away from home (Phase 3)
 
-The phone tries three routes in order: home Wi-Fi, then Tailscale, then a port on your home router.
+The phone tries three routes in order: home Wi-Fi, then your VPN, then a port on your home router.
 
 - **Tailscale (recommended):** install Tailscale on the PC and on the phone, sign in with the same account. Works on mobile data and behind any router, opens nothing to the internet.
-- **Choose the routes:** Settings → "Phones may connect through": Home Wi-Fi, Tailscale, Internet. The firewall rule opens only the ticked ones and the PC app refuses the others too.
-- **Router port:** the PC app asks the router (UPnP) to forward port 47900. If your internet provider shares one address between many homes, this can't work and the PC app says so under "Away from home". Turn it off in Settings if you only want Tailscale.
+- **ZeroTier:** the other VPN a phone can use. Create a network at ZeroTier Central, join it with its network ID on the PC and the phone, and tick both devices as authorized. If Tailscale is running too, the phone gets both addresses and tries Tailscale first.
+- **Radmin VPN:** Windows only, there is no Android app, so a phone can't use it. The PC app finds it and lets it through, but it only becomes useful once one PC can control another (next step).
+- **One extra permission prompt per VPN:** Windows usually treats VPN networks as Public, where the normal rule doesn't apply. Each VPN gets its own rule: this program and port only, at the PC's address on that VPN, from that VPN's address range only. Leave the VPN's network profile as it is; making it Private would open the PC's file sharing to everyone on that VPN.
+- **Connection mode:** Overview → Home Wi-Fi, VPN, Internet or All. The firewall opens only what you pick and the PC app refuses the others too.
+- **Router port:** the PC app asks the router (UPnP) to forward port 47900. If your internet provider shares one address between many homes, this can't work and the PC app says so under "Away from home". Pick VPN or Home Wi-Fi as the connection mode to keep it closed.
 - Strangers who find the open port can't get in: pinned TLS 1.3 plus the 256-bit device token, and an address that fails 5 times in 10 minutes is ignored.
-- Over Tailscale or the internet the stream starts at 8 Mbit/s and adjusts to the connection.
+- Over a VPN or the internet the stream starts at 8 Mbit/s and adjusts to the connection.
 
 ### Using it
 

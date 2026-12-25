@@ -1,10 +1,12 @@
 //! Remote Play host library: everything the PC side does, shared by the console host
 //! (`rph-host`) and the PC app.
 
+pub mod accounts;
 pub mod adapt;
 pub mod audio;
 pub mod clipboard;
 pub mod config;
+pub mod discovery;
 pub mod displays;
 pub mod encoder;
 pub mod engine;
@@ -18,7 +20,9 @@ pub mod library;
 pub mod pairing;
 pub mod protocol;
 pub mod reach;
+pub mod srp;
 pub mod tls;
+pub mod vpn;
 
 pub use config::Config;
 pub use engine::{Command, Engine, Event};

@@ -1,41 +1,44 @@
-Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It pairs once with my Windows PC by scanning a QR code, then connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through Tailscale (a separate VPN app the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency (H.264 or H.265), plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, shares the clipboard both ways, turns the phone into an Xbox-style game controller (on-screen or a Bluetooth controller paired to the phone), shows the PC's installed games and starts them, sends files both ways, and switches between the PC's monitors.
+Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It connects to my Windows PCs like a remote desktop app: by scanning a QR code, or by typing the PC's 9-digit ID and then either asking someone at the PC to accept, or logging in with an account's 6-digit PIN or password. It connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through a VPN (Tailscale or ZeroTier, separate apps the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency (H.264 or H.265), plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, shares the clipboard both ways, turns the phone into an Xbox-style game controller (on-screen or a Bluetooth controller paired to the phone), shows the PC's installed games and starts them, sends files both ways, and switches between the PC's monitors.
 
 Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET and VIBRATE only (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
 
-The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4). The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
+The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4 and the ID,
+request and PIN/password logins added in PC app 0.5, and the "vpn" address lines added after that). Keep the app's current look (dark background, teal
+accent, the existing logo and fonts) for every new screen. The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
 
 ==================================================
 SCREENS
 ==================================================
 
-1. Home screen, NOT paired yet:
-   - Short text: "Pair this phone with your PC once. On the PC, open Remote Play and click 'Show QR code'."
-   - Button "Scan QR code": use Google's code scanner from Play services
-     (dependency com.google.android.gms:play-services-code-scanner:16.1.0,
-     GmsBarcodeScanning.getClient(context, GmsBarcodeScannerOptions with FORMAT_QR_CODE).startScan()).
-     On success, take the barcode's rawValue as the pairing link. Show an error on failure or cancel.
-   - A text field "Or paste the pairing link" plus a "Pair" button, as a fallback.
-   - Validate the link (format below) before connecting. Show "That is not a Remote Play pairing code." if invalid.
-   - After the PC accepts the pairing, save the paired PC (see STORAGE) and go straight to the stream screen.
-
-2. Home screen, paired:
-   - Text: "Paired with <hostName>. The connection is encrypted and only this phone is allowed in."
-   - The saved routes, one per line: "Home Wi-Fi: <lan>", "Tailscale: <ts>" and "Internet: <wan>" (only the
-     ones that are saved). An "Edit" button lets the user correct the home Wi-Fi address (IP:port).
-   - "Connection mode": a segmented switch with four choices, saved in SharedPreferences as connectionMode:
-     "Home Wi-Fi" (value "l", the default), "Tailscale" ("t"), "Internet" ("i") and "Automatic" ("auto").
-     The user picks it by hand; the app never changes it on its own. Under the switch show one line:
-     - Home Wi-Fi: "Connects only over your home Wi-Fi (<lan>)."
-     - Tailscale: "Connects only through Tailscale (<ts>). Turn Tailscale on in its app first." If no
-       Tailscale address is saved: "No Tailscale address yet: install Tailscale on the PC and connect once
-       at home."
-     - Internet: "Connects only through your router's internet address (<wan>)." If none saved: "No internet
-       address yet: choose Internet or All in the PC app's Connection mode and connect once at home."
-     - Automatic: "Tries home Wi-Fi, then Tailscale, then internet."
-     If the chosen letter is not in allowedRoutes (see message type 5), show in orange: "The PC currently
-     doesn't allow this mode. Pick the same mode in the PC app's Connection mode box."
-   - Button "Connect" opens the stream screen.
-   - Button "Unpair and pair again" deletes the saved pairing.
+1. Home screen (always the first screen; there is no separate "not paired" screen):
+   a) "Connect to a PC" card at the top:
+      - A field "PC ID" (digits only, shown grouped as 123 456 789, 9 digits).
+      - The network switch right under it: a segmented control "Home Wi-Fi" ("l") | "VPN" ("t") |
+        "Internet" ("i") | "Auto" ("auto"). It is chosen by hand and remembered as the default for new PCs
+        (preference defaultMode, default "l"); the app never changes it by itself.
+      - When VPN or Internet is selected, a field "PC address" (IP or IP:port) appears, prefilled from a
+        saved PC with that ID if there is one. For VPN, hint: "The PC's Tailscale or ZeroTier address, shown
+        in the PC app". Accept any IPv4 address here, not only 100.x.x.x. For Internet, hint: "Your home's internet address with the port, from the PC app".
+      - Two buttons: "Ask to connect" and "Log in with PIN or password". The second opens a small form:
+        "Username" and "PIN or password" (password field with a show/hide eye; when the user types exactly
+        6 digits show a hint "6-digit PIN"), and a "Log in" button.
+      - A row "Scan QR code" (Google code scanner as before: com.google.android.gms:play-services-code-scanner:16.1.0,
+        GmsBarcodeScanning with FORMAT_QR_CODE) and "Paste pairing link" (opens a text field + Pair button).
+      All of these follow CONNECT BY ID or PAIRING LINK below, then save the PC (see STORAGE) and open the
+      stream screen.
+   b) "Your PCs" list under it: one card per saved PC with its name, its ID (grouped), how it was added
+      (QR code, Accepted on PC, or Account <username>), and a small chip with its network mode. Tap = connect
+      with the saved token (hello kind 1) using that PC's mode. A ⋮ menu per card: "Network: Home Wi-Fi /
+      VPN / Internet / Auto" (same four choices, saved per PC), "Edit addresses" (home, VPN and
+      internet IP:port fields; the VPN field may hold several, separated by commas), "Rename", and "Remove" (asks first). Under the mode chip show the one-line
+      hint for that mode:
+      - l: "Home Wi-Fi only (<lan>)."  t: "VPN only (<VPN name and address, or each of them>). Turn the VPN on first."  i: "Internet
+        only (<wan>)."  auto: "Tries home Wi-Fi, then VPN, then internet."
+      - If the address for the chosen mode is empty: "No <VPN|internet> address saved yet: add it with
+        Edit addresses, or connect once at home."
+      - If the letter is not in that PC's allowedRoutes (message type 5): orange text "This PC currently
+        doesn't allow this network. Pick the same mode in the PC app's Connection mode box."
+   c) The "Settings" section below (same settings as before, for all PCs).
    - A "Settings" section, saved in SharedPreferences:
      - Touch mode: "Trackpad" (default) or "Direct touch".
      - Trackpad speed: slider 0.5 to 3.0, default 1.5.
@@ -77,7 +80,7 @@ PAIRING LINK (what the QR code contains)
 rph://pair?a=<IP:port>&f=<fingerprint>&s=<secret>&n=<hostName>[&t=<IP:port>][&w=<IP:port>]
 
 - a: PC address on the home network, e.g. 192.168.1.18:47900 (port defaults to 47900 if missing)
-- t: optional, the PC's Tailscale address, e.g. 100.101.102.103:47900
+- t: optional, the PC's VPN address (Tailscale or ZeroTier), e.g. 100.101.102.103:47900 or 10.147.17.5:47900
 - w: optional, the home router's internet address with the forwarded port, e.g. 103.176.11.142:47900
 - f: SHA-256 of the PC's TLS certificate, 64 lowercase hex characters
 - s: one-time pairing secret, 32 hex characters = 16 bytes
@@ -88,39 +91,59 @@ Reject the link if the scheme is not "rph", the host part is not "pair", f is no
 STORAGE
 ==================================================
 
-Save: lanAddress (from a), tailscaleAddress (from t, may be empty), internetAddress (from w, may be empty),
-fingerprint, hostName, and a 32-byte device token.
-- The token is created with SecureRandom when pairing starts, and is only saved after the PC answers status 0.
-- Encrypt the token with an AES-256-GCM key kept in the Android Keystore
-  (KeyGenParameterSpec, alias "rph_token_key", BLOCK_MODE_GCM, ENCRYPTION_PADDING_NONE).
-  Store base64(iv + ciphertext) in SharedPreferences. Never store the token in plain text and never log it.
+Save a list of PCs (JSON in SharedPreferences, key "pcs"). Each PC: pcId (9 digits, may be empty for a PC
+added by QR from an older PC app), hostName, fingerprint (64 hex), lanAddress ("IP:port" or empty), vpnAddresses
+(a list of {"address": "IP:port", "name": "Tailscale" | "ZeroTier" | ""}, may be empty), internetAddress ("IP:port" or empty), allowedRoutes (letters, empty = unknown), mode ("l", "t", "i" or
+"auto"), addedBy ("qr", "request" or "account:<username>"), and the 32-byte device token, encrypted.
+- Pairing link: lanAddress = a, vpnAddresses = [t] with an empty name (or empty if there is no t), internetAddress = w, fingerprint = f, hostName = n,
+  mode = defaultMode. pcId is filled from the first message type 5 that carries "id".
+- Connect by ID: pcId = the ID typed, fingerprint = the one seen in the TLS handshake (see CONNECT BY ID),
+  the address that worked goes into the field for the chosen mode, hostName from the discovery answer (or
+  "PC <ID>").
+- If a PC with the same fingerprint is already saved, update it instead of adding a second one.
+- Each token is created with SecureRandom right before the hello that sends it, and only saved after the
+  PC answers status 0 (and, for a login, after M2 checked out).
+- Encrypt every token with an AES-256-GCM key kept in the Android Keystore (KeyGenParameterSpec, alias
+  "rph_token_key", BLOCK_MODE_GCM, ENCRYPTION_PADDING_NONE). Store base64(iv + ciphertext). Never store a
+  token, PIN or password in plain text, never log them, and never save the PIN or password at all.
+- If an older version of this app saved a "tailscaleAddress" for a PC, turn it into the first entry of
+  vpnAddresses (name "Tailscale") once at startup, so nobody has to pair again.
+- If an older version of the app saved a single paired PC (keys lanAddress, fingerprint, hostName, token...),
+  move it into the list once at startup (addedBy "qr", mode = the old connectionMode or "l").
 
 ==================================================
 CONNECTION (TLS 1.3 with a pinned certificate)
 ==================================================
 
-0. ROUTES. The route comes from connectionMode, chosen by hand (see the paired home screen):
-   - "l": only lanAddress (connect timeout 3 s). "t": only tailscaleAddress (6 s). "i": only internetAddress
+0. ROUTES. The route comes from the PC's saved mode (or, for a new connection by ID, the switch on the
+   home screen), chosen by hand:
+   - "l": only lanAddress (connect timeout 3 s). "t": only vpnAddresses, one after the other
+     in the saved order (4 s each, 6 s if there is just one). "i": only internetAddress
      (8 s). Never fall back to another route in these modes, and do not skip the chosen route because of
      allowedRoutes (just try it; the PC refuses it if that mode is off there).
-   - "auto": try home Wi-Fi (1.5 s), then Tailscale (4 s), then internet (5 s), skipping empty ones and ones
+   - "auto": try home Wi-Fi (1.5 s), then each of vpnAddresses (4 s each), then internet (5 s), skipping empty ones and ones
      not in allowedRoutes; the first that completes steps 1 to 6 wins.
-   While connecting show "Connecting via home Wi-Fi…", "…via Tailscale…" or "…via internet…". Show the
+   While connecting show "Connecting via home Wi-Fi…", "…via <VPN name, or VPN>…" or "…via internet…". Show the
    route in use in the stats overlay. A pinned-certificate mismatch or a status 1–4 answer stops at once
    (show that error). If the chosen route fails (connect timeout, refused or reset), show for the mode:
    - l: "Couldn't reach <hostName> on home Wi-Fi. Use the same Wi-Fi as the PC, and check that the PC app's
      Connection mode is Home Wi-Fi or All."
-   - t: "Couldn't reach <hostName> through Tailscale. Turn Tailscale on in its app on this phone (same account
-     as the PC), check the PC shows Connected in Tailscale, and that the PC app's Connection mode is
-     Tailscale or All."
+   - t: "Couldn't reach <hostName> through the VPN. Turn on <the VPN names, or "Tailscale or ZeroTier"> on this
+     phone (same Tailscale account, or same ZeroTier network, as the PC), check it is connected on the PC too,
+     and that the PC app's Connection mode is VPN or All."
    - i: "Couldn't reach <hostName> over the internet. The PC app's Connection mode must be Internet or All and
      its router port must say open."
    - auto: "Couldn't reach <hostName> any way. At home use the same Wi-Fi as the PC; away from home turn on
-     Tailscale on this phone."
-   Pairing uses the a address from the link (it is the PC's chosen mode's address). Auto-reconnect uses only
+     your VPN (Tailscale or ZeroTier) on this phone."
+   Pairing ignores the mode: it tries the link's a address (home Wi-Fi, 3 s) first, then t (6 s), then w
+   (8 s), whichever are present, and uses the first that answers (the PC lets home Wi-Fi in while its QR
+   code shows, in every mode). After pairing, save t and w from the link, and keep streaming on the
+   connection that paired. If defaultMode is "t" and the link had no t, show once: "The PC's
+   code had no VPN address. Start Tailscale or ZeroTier on the PC; the address is saved on the next connection."
+   Auto-reconnect uses only
    the chosen mode's route (all three in "auto").
-   While streaming, the toolbar has a "Route: <Home Wi-Fi|Tailscale|Internet|Automatic>" button that opens
-   the same four choices; picking another one saves it, disconnects cleanly and connects again with it
+   While streaming, the toolbar has a "Route: <Home Wi-Fi|VPN|Internet|Auto>" button that opens
+   the same four choices; picking another one saves it as this PC's mode, disconnects cleanly and connects again with it
    (show "Switching to <mode>…").
 1. Open a plain TCP Socket to the address: the route's connect timeout, TCP_NODELAY on, receive buffer 1 MB, read timeout 10 s.
 2. Wrap it with SSLSocketFactory.createSocket(socket, host, port, true). Set enabledProtocols = ["TLSv1.3"].
@@ -135,16 +158,95 @@ CONNECTION (TLS 1.3 with a pinned certificate)
    - Pairing:        ASCII "RPH3", byte 2, then the 16-byte secret from the link,
                      then the new 32-byte token, then 1 byte name length, then the
                      device name in UTF-8 (Build.MODEL, cut to at most 64 bytes).
+   - Ask to connect and Log in: see CONNECT BY ID (hello kinds 3 and 4).
 6. Read the 5-byte reply: ASCII "RPH3" then a status byte.
    - 0 = OK. Continue. (If pairing, save the pairing now.)
-   - 1 = "The PC doesn't know this phone. Unpair and pair again."
+   - 1 = "The PC doesn't know this phone any more. Remove it from Your PCs and connect again."
    - 2 = "The PC isn't in pairing mode. In Remote Play on the PC click 'Show QR code' and scan the new code."
+   - 3 after a login = "Wrong username, PIN or password." (after pairing: the text below)
+   - 5 = "The request was declined on the PC."
+   - 6 = "Nobody accepted the request on the PC within 30 seconds."
+   - 7 = login continues (only after hello kind 4, see CONNECT BY ID); never an error.
+   - 8 = "Too many wrong tries. This account is locked for 15 minutes."
+   - 9 = "This way of connecting is turned off in the PC app (Who can connect by ID)."
    - 3 = "Pairing code is wrong or expired (codes last 5 minutes). Scan the new QR code."
    - 4 = "The PC rejected the request. Make sure the phone app and the PC app are both up to date."
    - anything else = "The PC rejected the request (status N)."
    If the first 4 bytes are not "RPH3": "This PC runs a different version of Remote Play. Update the PC app."
    For any non-zero status, close the connection.
 7. Set the read timeout back to 0 (no timeout).
+
+==================================================
+CONNECT BY ID (Ask to connect, Log in with PIN or password)
+==================================================
+
+A. FIND THE PC BY ITS ID
+   - Home Wi-Fi ("l") and Auto: send the UDP datagram ASCII "RPHD1?" + the 9 ID digits to port 47900 at
+     255.255.255.255 and at the Wi-Fi network's broadcast address (from ConnectivityManager LinkProperties:
+     the IPv4 LinkAddress of the active Wi-Fi network, host bits set to 1). Use a DatagramSocket with
+     broadcast = true. Wait 1 s for an answer; send up to 3 times.
+   - VPN ("t"): send the same datagram (unicast) to the typed address, or to every saved VPN address, port 47900
+     (or the port given), 3 tries of 1.5 s. The first answer wins.
+   - Internet ("i"): no UDP; go straight to B with the typed address (the ID is checked by the code shown
+     on both screens for Ask, and by the login proof for Log in).
+   - Auto: try home Wi-Fi first, then VPN if an address is saved, then internet.
+   - The answer is UTF-8 lines: "RPHD1!" then id=<9 digits>, name=<PC name>, port=<TCP port>,
+     fp=<64 hex>. Ignore answers whose id differs. The PC's address is the answer's source IP plus port.
+   - No answer: "Couldn't find PC <ID> on this Wi-Fi. Check the ID, use the same Wi-Fi as the PC, or switch
+     to VPN and enter the PC's Tailscale or ZeroTier address."
+
+B. CONNECT (TLS)
+   - Same TCP + TLS 1.3 steps as CONNECTION 1 to 3, except the trust manager: if A gave a fingerprint, pin
+     exactly that one; for Internet (no fingerprint yet) accept the certificate the PC presents and remember
+     its SHA-256 (32 bytes) as F. In both cases F = SHA-256 of chain[0].getEncoded() of this connection.
+   - The 6-character check code = the first 3 bytes of F as upper-case hex (e.g. "AB12CD").
+
+C. ASK TO CONNECT (hello kind 3)
+   - Send: ASCII "RPH3", byte 3, a new 32-byte token, 1 byte name length, the device name (Build.MODEL,
+     max 64 bytes).
+   - Set the read timeout to 40 s and show a waiting screen: "Waiting for someone to accept on <PC name>…
+     The PC shows code <CODE>; it must match: <CODE>." with a Cancel button (closes the socket).
+   - Read the 5-byte reply: 0 = accepted (save the PC with addedBy "request"; the person at the PC may have
+     ticked "let this device in next time", but always save it: if they didn't, the next normal connect
+     answers status 1 and the app shows "This PC no longer knows this phone. Ask to connect again."), then
+     continue at CONNECTION step 7 and stream. 5 / 6 / 9 = show the status text.
+
+D. LOG IN WITH PIN OR PASSWORD (hello kind 4, SRP-6a)
+   Constants: N = the 2048-bit prime of RFC 5054 (hex below), g = 2, H = SHA-256. All numbers are unsigned
+   big-endian. PAD(x) = x as exactly 256 bytes (left-pad with zeros). In Kotlin use BigInteger(1, bytes) to
+   read, and strip the extra leading 0 byte of toByteArray() before padding.
+   N = AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050A37329CBB4A099ED8193E0757767A13DD523
+       12AB4B03310DCD7F48A9DA04FD50E8083969EDB767B0CF6095179A163AB3661A05FBD5FAAAE82918A9962F0B93B855F9
+       7993EC975EEAA80D740ADBF4FF747359D041D5C33EA71D281E446B14773BCA97B43A23FB801676BD207A436C6481F1D2
+       B9078717461A5B9D32E688F87748544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB3786160279004E57AE6AF87
+       4E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB694B5C803D89F7AE435DE236D525F54759B65
+       E372FCD68EF20FA7111F9E4AFF73   (one number, 512 hex digits, no spaces)
+   Steps:
+   1. a = 32 random bytes (SecureRandom) as a number; A = g^a mod N.
+   2. Send: ASCII "RPH3", byte 4, 1 byte username length, the username (UTF-8, max 64 bytes), PAD(A)
+      (256 bytes), a new 32-byte token, 1 byte name length, the device name.
+   3. Read 5 bytes. If the status is not 7, show its text and stop. Then read salt (16 bytes) and B
+      (256 bytes). Stop with "The PC sent an invalid login answer." if B mod N == 0.
+   4. Compute:
+        k  = H(PAD(N) || PAD(g))
+        u  = H(PAD(A) || PAD(B))                       (as a number)
+        x  = H(salt || H(lowercase(username) + ":" + secret as UTF-8))   (as a number)
+        S  = (B - k * g^x mod N  + N) mod N, raised to (a + u * x), mod N
+        K  = H(PAD(S))
+        M1 = H(PAD(A) || PAD(B) || K || F)             (F = the 32-byte certificate hash from B above)
+        M2 = H(PAD(A) || M1 || K || F)
+   5. Send M1 (32 bytes). Read 5 bytes: status 0 means the PIN/password was right; then read 32 bytes and
+      compare them with M2 using MessageDigest.isEqual. If they differ, close and show "That PC couldn't
+      prove it is PC <ID>. Don't log in from this network." Status 3 / 8 / 9: show the status text.
+   6. On success save the PC (addedBy "account:<username>") with the token and F, then continue at
+      CONNECTION step 7 and stream. Clear the PIN/password from memory; never store it.
+   Test vector (write a unit test with it): username "keval", secret "123456", salt = bytes 00 01 02 … 0f,
+   F = 32 bytes of 0xab, a = 32 bytes of 0x01, b (the PC's secret) = 32 bytes of 0x02. Then
+      PAD(A) = 6dd7b6061e0816d10a5b9204a859fc042153cf8c3337b1449b063f1f9dccbbe7333b96115a5525620e320eb4a85bdf30b8deedb3490802442e2c8777bbd0e612ce11e845e9566aa461dcb1e7b7ea7e3151d1c7a561683717d1521854c1fe1affe299678b450be8eae0b99c6e31499b725a204af4377d6eda04a9d5238136d5a4bd896fcdeabc24992165a22afcd60bb41ebbcaf6c72e22377d5ae2f2954c52110691cdcd504d95faf506ebfa742abe14a4350ee1fb7b1203d0eab2c8a280cee46f5f4d89f0e7074fa9e843b21749dd246f14eee1ad5760e46fbc76a103e5e1522cdacaa8cca8fdea52f9967e7515c466fb279f85fbebf9bd020af73146577d52
+      PAD(B) = 3af722d715db53c970c3ea4ebb07319a2b0dac9caa2346d8e2afa0f76eb3f4756aba9864574b429734ab0136b2f21fbb5e8d763ab87f23ddfa8f434e1fdf1b2b478a68a8e147e04221e668a5e04fee53fe2d095b72b8a6064400f1387c0dbc5a9c2490de2cf9a88d6b04dd424ff4a52efec4685f7397d59ac144bac32be4ade91c0d4bdfae758dce6cd2514db06ef63710580a6b54ee9f6193024d552fd132ff420a91b5a4aa3731ea9bb91a7ac405864b6bcdb4365c5c4fd539c7670e7edf37d8bb8b65c01578a972d3301a091dc8163657b1a620e56d5e21ce345940ace7c5c2511c64bc2f8cfb9c710283d6beb28d9c97c9690cde11de873fdbcb884755c9
+      M1 = 86513656b165a0bd2a150aca3319b8562784bbf347ce5f6f4c450e871826ddb6
+      M2 = b6b2a92b0f50be5d201aae8db57674246576b62851d88a34c17abb0c462aaf97
+   (verifier v = g^x mod N = 48936c761651069fcb801fe1c53e8941b0c70ae47a86930f4de2c4c87c940e12e055e421ee0bfbe3d0346536eb4ae6a48801734b0849b93b051e39a33e1d42b0147def707480db456f2e81a28c8d4028358ff40bde9e2a3d3f8f849734a7c985dc864b7c2bf6cdaef4504775b4568930ff3fd8c5ecc5462f2ed4ff7e327d527e2c40403d6649ac2b6453d2533520a3cf62a81cb17ed7935f42870b9e2e70197901e9702404b3576d36e5e3a4b031024efdd90a5e7083b94b5e18607197b25d9e4ffec9597dd07a2eb1fd8e201dc72d1c2417d4fe9a6ead03abed24d7dc1edb4ff8e7272825eb75ac1a835eb3e48219d7e2507088574ca9908c2d76d8b6a655bf; the PC computes B = (k*v + g^b) mod N.)
 
 ==================================================
 MESSAGES FROM THE PC (inside TLS)
@@ -162,13 +264,20 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
   usually 48000 Hz, 2 channels). See SOUND.
 - type 4 = clipboard text copied on the PC, UTF-8.
 - type 5 = the PC's current addresses, sent once right after the OK reply: UTF-8 lines "key=value" separated
-  by "\n", keys lan, routes, ts and wan (ts and wan only when available). Save lan as lanAddress, ts as
-  tailscaleAddress and wan as internetAddress; when ts or wan is missing, keep the saved value.
-  routes lists the routes the PC allows as letters: l = home Wi-Fi, t = Tailscale, i = internet (e.g. "lt").
+  by "\n", keys lan, routes, id, ts, vpn and wan (ts, vpn and wan only when available; ignore keys you
+  don't know). id is the PC's 9-digit ID:
+  save it as pcId. Save lan as lanAddress and wan as internetAddress; when
+  wan is missing, keep the saved value. "vpn" can appear several times, one line per VPN the PC runs, best first:
+  vpn=<IP:port> <VPN name>, e.g. "vpn=100.101.102.103:47900 Tailscale" and "vpn=10.147.17.5:47900 ZeroTier".
+  Replace vpnAddresses with these lines, in this order, then add back at the end any saved entry whose name is
+  not among them (that VPN may just be off on the PC now); drop entries with an empty name whose address is
+  now listed. If there is no vpn line but there is a ts line (older PC app), save ts as the "Tailscale" entry.
+  If there is neither, keep the saved list.
+  routes lists the routes the PC allows as letters: l = home Wi-Fi, t = VPN, i = internet (e.g. "lt").
   Save it as allowedRoutes and, from then on, skip routes whose letter is missing (if it was never received,
   try all). Show the allowed routes on the paired home screen. This keeps
   the routes up to date without pairing again (for example when the home internet address changes).
-  The PC also starts at a lower quality when the phone connects over Tailscale or the internet; nothing
+  The PC also starts at a lower quality when the phone connects over a VPN or the internet; nothing
   to do on the phone for that.
 - type 7 = stream info, sent right before the first video frame of every (re)started stream: UTF-8 lines
   "key=value" separated by "\n": codec (h264 or hevc), display (index of the monitor being streamed, from 0),
@@ -382,7 +491,7 @@ STATS OVERLAY (refresh once per second, when enabled)
 - received fps, shown fps, Mbit/s, dropped video frames
 - reconnect count for this session
 - average and maximum decode time in ms (render time minus presentationTimeUs)
-- network round-trip time in ms, and the route in use (home Wi-Fi, Tailscale or internet)
+- network round-trip time in ms, and the route in use (home Wi-Fi, the VPN's name, or internet)
 - audio: on/off, blocks waiting (in ms), dropped blocks
 - decoder name, codec (H.264 or H.265), which low-latency option (a, b or c) was accepted, and whether
   FEATURE_LowLatency is supported

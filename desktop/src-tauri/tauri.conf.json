@@ -12,16 +12,16 @@
       {
         "label": "main",
         "title": "Remote Play",
-        "width": 460,
-        "height": 760,
-        "minWidth": 380,
-        "minHeight": 520,
+        "width": 1120,
+        "height": 740,
+        "minWidth": 640,
+        "minHeight": 540,
         "visible": false,
         "center": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://cdn.cloudflare.steamstatic.com"
     }
   },
   "bundle": {
