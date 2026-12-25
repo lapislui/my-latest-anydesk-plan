@@ -219,6 +219,20 @@ fn run() {
     phone.send(6, &[0, 0x20, 0]);
     let picture = later(&mut phone, Duration::from_secs(4));
     show("locked-after-key", &picture);
+
+    // This Windows wants Ctrl+Alt+Del before it shows the sign-in box, which only the service's
+    // real one can do. Then typing must reach the password field.
+    for (key, down) in [(0x11, 1), (0x12, 1), (0x2E, 1), (0x2E, 0), (0x12, 0), (0x11, 0)] {
+        phone.send(6, &[0, key, down]);
+    }
+    let before = picture;
+    let picture = later(&mut phone, Duration::from_secs(5));
+    show("sign-in", &picture);
+    phone.send(7, b"abc123");
+    let picture = later(&mut phone, Duration::from_secs(4));
+    show("typed", &picture);
+    assert!(!service_log().contains("Ctrl+Alt+Del:"), "Windows refused Ctrl+Alt+Del");
+    note(&format!("Ctrl+Alt+Del: keyframe {} -> {} bytes", before.len(), picture.len()));
     assert!(locked.1 - locked.0 > 40, "the lock screen must not be one flat colour: {locked:?}");
     phone.send(1, &[1; 8]);
     while phone.next().0 != protocol::TYPE_PONG {}
