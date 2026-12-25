@@ -1,53 +1,162 @@
 Build (or update) a native Android app in Kotlin with Jetpack Compose, called "Remote Play". It connects to my Windows PCs like a remote desktop app: by scanning a QR code, or by typing the PC's 9-digit ID and then either asking someone at the PC to accept, or logging in with an account's 6-digit PIN or password. It connects over an encrypted TLS 1.3 socket: on home Wi-Fi directly, and away from home through a VPN (Tailscale or ZeroTier, separate apps the user installs on the phone) or through a port the PC opened on the home router. It shows the PC screen full screen with the lowest possible latency (H.264 or H.265), plays the PC's sound, lets me control the PC's mouse and keyboard from the phone, shares the clipboard both ways, turns the phone into an Xbox-style game controller (on-screen or a Bluetooth controller paired to the phone), shows the PC's installed games and starts them, sends files both ways, and switches between the PC's monitors.
 
-Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET and VIBRATE only (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
+Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET, ACCESS_NETWORK_STATE (needed to read the Wi-Fi and VPN state; Android asks nothing for it) and VIBRATE only (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
 
 The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4 and the ID,
-request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 and kind 17 added after that; older PC apps simply ignore kind 17). Keep the app's current look (dark background, teal
-accent, the existing logo and fonts) for every new screen. The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
+request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 and kind 17 added after that; older PC apps simply ignore kind 17). The home screen gets the new layout described under
+SCREENS; if a picture of it is attached, match that picture. Keep the app's own logo, fonts and teal accent everywhere, and leave the stream
+screen as it is described here. The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
 
 ==================================================
 SCREENS
 ==================================================
 
-1. Home screen (always the first screen; there is no separate "not paired" screen):
-   a) "Connect to a PC" card at the top:
-      - A field "PC ID" (digits only, shown grouped as 123 456 789, 9 digits).
-      - The network switch right under it: a segmented control "Home Wi-Fi" ("l") | "VPN" ("t") |
-        "Internet" ("i") | "Auto" ("auto"). It is chosen by hand and remembered as the default for new PCs
-        (preference defaultMode, default "l"); the app never changes it by itself.
-      - When VPN or Internet is selected, a field "PC address" (IP or IP:port) appears, prefilled from a
-        saved PC with that ID if there is one. For VPN, hint: "The PC's Tailscale or ZeroTier address, shown
-        in the PC app". Accept any IPv4 address here, not only 100.x.x.x. For Internet, hint: "Your home's internet address with the port, from the PC app".
-      - Two buttons: "Ask to connect" and "Log in with PIN or password". The second opens a small form:
-        "Username" and "PIN or password" (password field with a show/hide eye; when the user types exactly
-        6 digits show a hint "6-digit PIN"), and a "Log in" button.
-      - A row "Scan QR code" (Google code scanner as before: com.google.android.gms:play-services-code-scanner:16.1.0,
-        GmsBarcodeScanning with FORMAT_QR_CODE) and "Paste pairing link" (opens a text field + Pair button).
-      All of these follow CONNECT BY ID or PAIRING LINK below, then save the PC (see STORAGE) and open the
-      stream screen.
-   b) "Your PCs" list under it: one card per saved PC with its name, its ID (grouped), how it was added
-      (QR code, Accepted on PC, or Account <username>), and a small chip with its network mode. Tap = connect
-      with the saved token (hello kind 1) using that PC's mode. A ⋮ menu per card: "Network: Home Wi-Fi /
-      VPN / Internet / Auto" (same four choices, saved per PC), "Edit addresses" (home, VPN and
-      internet IP:port fields; the VPN field may hold several, separated by commas), "Rename", and "Remove" (asks first). Under the mode chip show the one-line
-      hint for that mode:
-      - l: "Home Wi-Fi only (<lan>)."  t: "VPN only (<VPN name and address, or each of them>). Turn the VPN on first."  i: "Internet
-        only (<wan>)."  auto: "Tries home Wi-Fi, then VPN, then internet."
-      - If the address for the chosen mode is empty: "No <VPN|internet> address saved yet: add it with
-        Edit addresses, or connect once at home."
-      - If the letter is not in that PC's allowedRoutes (message type 5): orange text "This PC currently
-        doesn't allow this network. Pick the same mode in the PC app's Connection mode box."
-   c) The "Settings" section below (same settings as before, for all PCs).
-   - A "Settings" section, saved in SharedPreferences:
-     - Touch mode: "Trackpad" (default) or "Direct touch".
-     - Trackpad speed: slider 0.5 to 3.0, default 1.5.
-     - Play PC sound: on by default.
-     - Share clipboard: on by default.
-     - Show stats: off by default.
-     - Show gamepad when a stream starts: off by default.
-     - Gamepad opacity: slider 20% to 100%, default 60%.
-     - Vibrate on gamepad buttons: on by default.
+1. HOME SCREEN (always the first screen; there is no separate "not paired" screen). Portrait. It is laid out like
+   AnyDesk's Android start screen so it feels familiar, but with this app's own name, logo and teal accent. Never
+   use AnyDesk's name, logo or red, and leave out its data-collection card and product-key messages. This layout replaces the home screen
+   of any earlier version completely.
+   Colors: background #141517, address box #3A3B3F, cards and sheets #2A2B2F, dividers #3A3C41, text #FFFFFF,
+   secondary text #9B9FA8, accent #14B8A6, light accent text #5EEAD4, warning #F59E0B, good #22C55E.
+   Side margins 16 dp. Every icon button has a 48 dp touch area and a contentDescription. The whole page scrolls as one
+   (a LazyVerticalGrid whose header holds parts c and d); the top bar and address box (a and b) stay fixed above it.
+   Draw behind the system bars and pad with WindowInsets.safeDrawing on this screen (this does not apply to the
+   stream screen).
+
+   a) Top bar, 56 dp: menu icon (three lines) on the left opens the SIDE MENU; the logo and "Remote Play" in bold
+      24 sp centered; on the right a 36 dp white outlined circle with a QR icon = scan a QR code (Google code
+      scanner: com.google.android.gms:play-services-code-scanner:16.1.0, GmsBarcodeScanning with FORMAT_QR_CODE).
+
+   b) Address box: full width, 64 dp high, 8 dp corners, 22 sp text, hint "Enter PC ID". Number keyboard, digits
+      only, at most 9, shown grouped as 123 456 789 while typing.
+      - Empty: a microphone icon on the right. It starts RecognizerIntent.ACTION_RECOGNIZE_SPEECH through
+        ActivityResultContracts.StartActivityForResult with EXTRA_LANGUAGE_MODEL = LANGUAGE_MODEL_FREE_FORM and
+        EXTRA_PROMPT "Say the PC's ID". Keep only the digits of the first result, at most 9, and put them in the box
+        (never connect by itself). Catch ActivityNotFoundException: message "Voice input isn't available on this phone."
+        This needs no microphone permission; do not add one.
+      - Not empty: a clear icon (×) and a teal arrow →.
+      - While the box has focus or is not empty, it gets a 2 dp teal outline and the CONNECT PANEL takes the place
+        of everything below it. × or the phone's Back button empties the box, closes the panel and shows the
+        normal page again.
+
+   c) Your PC block, centered:
+      - "Your PC: <name>" in bold 18 sp, and under it that PC's ID in bold 46 sp teal, grouped, on one line
+        (shrink the text if it does not fit). This is the saved PC with the newest lastConnected, or the one added
+        last if none was ever connected. The phone itself has no ID, because it can't be controlled: never invent
+        one and never write "Your Address". If the saved PC has no ID yet, show its name in the big line instead.
+      - Tap the ID = connect to that PC. Long press = copy the ID, message "ID copied".
+      - Four icons in a row under it, 32 dp, 16 dp apart:
+        1. Help (question mark in a circle): opens the HELP sheet.
+        2. Lock: "Log in with PIN or password" to this PC: opens the CONNECT PANEL with this PC's ID, network mode
+           and address filled in and the login form already open.
+        3. Share: the Android share sheet (Intent.ACTION_SEND, text/plain) with "<name>: Remote Play ID <grouped ID>".
+           Hidden when the PC has no ID. Never share a token, address or fingerprint.
+        4. Checklist: opens the CONNECTION CHECK for this PC. White when checks 1 to 4 there are fine; orange
+           with a small "!" badge when one of them fails.
+      - No PC saved: "Your PC" and "No PC yet" in gray, and only the Help icon.
+
+   d) Tab row: four icon tabs without text on the left (30 dp icons, 4 dp white line under the chosen one) and one
+      icon button on the right:
+      1. Monitors icon = All PCs (default), in the order they were added.
+      2. Star = Favorites. Empty: "No favorites yet. Tap the star on a PC."
+      3. Clock with a back arrow = Recent: PCs with a lastConnected, newest first. Empty: "No connections yet."
+      4. Binoculars = Nearby, see NEARBY.
+      The button on the right switches between grid and list and shows the icon of the current view. Save the
+      choice (preference "homeView", default grid). The chosen tab is not saved.
+
+   e) PC cards. The same PCs in both views:
+      - Grid: 2 equal columns, 12 dp apart. Top part 104 dp high with a diagonal gradient and a half-transparent
+        monitor icon in the middle, a star at the top left (outline or filled = favorite, tap toggles it) and ⋮ at the
+        top right. Under it the name (bold 16 sp, one line, cut with …), the grouped ID, and a small teal chip
+        with the network mode (Home Wi-Fi, VPN, Internet or Auto).
+      - List: rows 76 dp high: a 60x46 dp gradient picture with the monitor icon, name and ID, on the right the mode
+        chip with the last connection under it ("Today 22:10", "Yesterday", "18 Dec", empty if never), then ⋮.
+      - Gradients, picked by the first byte of the fingerprint modulo 5 so a PC keeps its color:
+        #0F766E→#1E3A8A, #9D3F7C→#6D28D9, #B45309→#7C2D12, #3B6EA8→#2B4A7F, #0F172A→#334155.
+      - The chip turns orange when checks 1 to 4 of the CONNECTION CHECK fail for that PC.
+      - Tap = connect with the saved token (hello kind 1) using that PC's mode.
+      - ⋮ menu: "Network: Home Wi-Fi / VPN / Internet / Auto" (saved per PC), "Connection check", "Log in with PIN
+        or password" (same as the lock icon), "Add to favorites" / "Remove from favorites", "Edit addresses" (home, VPN and internet IP:port fields; the VPN field may
+        hold several, separated by commas), "Rename", and "Remove" (asks first). "Edit addresses" also shows how
+        the PC was added (QR code, Accepted on PC, or Account <username>).
+      - No PC saved, in tab 1: one card in the middle, 282x216 dp, light gray gradient #DFE0E1→#B3B4B5 with black
+        text: title "Add your first PC", text "Open Remote Play on the PC and click Pair a phone, then scan the code
+        it shows. Or type the PC's ID in the box at the top.", and at the bottom an underlined "Scan QR code".
+
+   f) Short messages on this screen ("ID copied" and the like) are a dark gray pill at the bottom center, 3 seconds.
+
+   CONNECT PANEL (under the address box, while an ID is being typed):
+      - If the 9 digits belong to a saved PC: first a card with its name and a "Connect" button (hello kind 1, its
+        saved mode). The rest stays available below it.
+      - "Network": a segmented control "Home Wi-Fi" ("l") | "VPN" ("t") | "Internet" ("i") | "Auto" ("auto"). It
+        is chosen by hand and remembered as the default for new PCs (preference defaultMode, default "l"); the app
+        never changes it by itself. For a saved PC it starts on that PC's mode, and a change here is then saved
+        only after a successful connection, for that PC only.
+      - When VPN or Internet is selected, a field "PC address" (IP or IP:port), prefilled from the saved PC with
+        that ID if there is one. For VPN, hint: "The PC's Tailscale or ZeroTier address, shown in the PC app".
+        Accept any IPv4 address here, not only 100.x.x.x. For Internet, hint: "Your home's internet address with the
+        port, from the PC app".
+      - Two full-width buttons, 50 dp: "Ask to connect" (filled teal) and "Log in with PIN or password" (teal
+        outline). The second opens a small form in place: "Username" and "PIN or password" (password field with a
+        show/hide eye; when the user types exactly 6 digits show a hint "6-digit PIN"), and a "Log in" button.
+      - The arrow → and the keyboard's Go key do the same as "Connect" for a saved PC, and as "Ask to connect" for any other.
+      - The buttons and the arrow are gray until the ID has 9 digits and a needed address is filled in.
+      - Below: "Scan QR code" and "Paste link" (opens a text field + Pair button).
+      - The panel scrolls and uses imePadding(), so the keyboard never covers a field or button.
+      - These follow CONNECT BY ID or PAIRING LINK below, then save the PC (see STORAGE) and open the stream screen.
+
+   SIDE MENU (a ModalNavigationDrawer; opens with the menu icon or a swipe from the left edge): the logo and
+      name, then "Scan QR code", "Paste pairing link", "Settings", "Help", and the app version in small gray text at the bottom.
+
+   HELP sheet (bottom sheet), three short parts:
+      - "Find the PC's ID": "Open Remote Play on the PC. The 9-digit ID is at the top."
+      - "Ways to get in": "Scan the QR code, ask someone at the PC to accept, or log in with your PIN or password."
+      - "Away from home": "Turn on Tailscale or ZeroTier on the phone and the PC, and set the network to VPN."
+
+   CONNECTION CHECK (bottom sheet for one PC): five rows, each with a green check mark or an orange warning triangle,
+      a bold title and a small gray line under it, then a "Connect" button that always works.
+      1. "Network: <mode>", always green. "Change" opens the four choices. Under it the hint for that mode:
+         l: "Home Wi-Fi only". t: "VPN only". i: "Internet only". auto: "Tries home Wi-Fi, then VPN, then internet".
+      2. "Address saved" with the address(es) for the mode and the VPN's name; "Edit" opens Edit addresses. If empty:
+         "No <VPN|internet> address saved yet: add it with Edit, or connect once at home." In auto one address is enough.
+      3. "PC allows this network" with the allowed networks by name. Orange if the mode's letter is not in
+         allowedRoutes: "This PC currently doesn't allow this network. Pick the same mode in the PC app's Connection mode box."
+         If allowedRoutes is empty (never received): green, "Known after the first connection". In auto one allowed route is enough.
+      4. The phone's own network, updated live: l: "Phone is on Wi-Fi" / "Phone is not on Wi-Fi"; t: "VPN is on" /
+         "VPN is off on this phone: turn on Tailscale or ZeroTier"; i: "Phone is online" / "Phone is offline"; auto:
+         the same as i.
+      5. "PC answers" / "PC doesn't answer: check that it is on and Remote Play is open". Checked when the sheet opens
+         and with "Try again": send the UDP question of CONNECT BY ID part A with this PC's ID to the saved home and
+         VPN addresses that the mode uses, 3 tries of 1 s; "Checking…" while it runs. An answer counts only if its
+         fp equals the saved fingerprint. Leave this row out in Internet mode and when the PC has no ID.
+      For check 4 use two ConnectivityManager.registerNetworkCallback requests while the home screen is visible, and
+      unregister them when it is not: one NetworkRequest with TRANSPORT_WIFI, one with TRANSPORT_VPN and
+      removeCapability(NET_CAPABILITY_NOT_VPN) (without that, a VPN is never reported). "Online" comes from
+      registerDefaultNetworkCallback. Never use only the default network to find the Wi-Fi: while a VPN is on, the
+      default network is the VPN.
+
+   NEARBY (tab 4): PCs with Remote Play open on this Wi-Fi.
+      - When the tab opens, and with a refresh icon next to the text "On this Wi-Fi", send the UDP datagram ASCII
+        "RPHD1?" with nothing after it to port 47900 at 255.255.255.255 and at the Wi-Fi's broadcast address (from
+        LinkProperties of the Wi-Fi network found above), 3 times, 1 s apart, and collect every answer (format in CONNECT BY ID part A)
+        for 3 s. Bind the socket with wifiNetwork.bindSocket(socket) first; if that throws, continue without it.
+        Do this off the main thread. One card per fp. Stop when the tab closes.
+      - A PC that is already saved (same fp) shows its normal card; tap = connect with the saved token and pinned
+        fingerprint to the address in the answer, and save that address as lanAddress after status 0. Its saved mode does not change.
+      - A new PC shows its name, ID and a chip "New"; tap puts its ID in the address box, sets the network to Home
+        Wi-Fi for this connection and opens the CONNECT PANEL. Never add or trust a PC just because it answered.
+      - Searching: "Looking for PCs…". Nothing found: "No PC found. Open Remote Play on the PC, and use the same Wi-Fi with
+        Connection mode Home Wi-Fi or All." Phone not on Wi-Fi: "Connect this phone to Wi-Fi to look for PCs."
+
+2. SETTINGS SCREEN (from the side menu, with a back arrow; the same settings as before, for all PCs), saved in
+   SharedPreferences:
+   - Touch mode: "Trackpad" (default) or "Direct touch".
+   - Trackpad speed: slider 0.5 to 3.0, default 1.5.
+   - Play PC sound: on by default.
+   - Share clipboard: on by default.
+   - Show stats: off by default.
+   - Show gamepad when a stream starts: off by default.
+   - Gamepad opacity: slider 20% to 100%, default 60%.
+   - Vibrate on gamepad buttons: on by default.
 
 3. Stream screen:
    - Landscape (sensorLandscape), full-screen immersive (hide status and navigation bars), keep the screen on.
@@ -90,13 +199,16 @@ STORAGE
 Save a list of PCs (JSON in SharedPreferences, key "pcs"). Each PC: pcId (9 digits, may be empty for a PC
 added by QR from an older PC app), hostName, fingerprint (64 hex), lanAddress ("IP:port" or empty), vpnAddresses
 (a list of {"address": "IP:port", "name": "Tailscale" | "ZeroTier" | ""}, may be empty), internetAddress ("IP:port" or empty), allowedRoutes (letters, empty = unknown), mode ("l", "t", "i" or
-"auto"), addedBy ("qr", "request" or "account:<username>"), and the 32-byte device token, encrypted.
+"auto"), addedBy ("qr", "request" or "account:<username>"), favorite (default false), lastConnected (time of the last
+status 0, 0 = never), and the 32-byte device token, encrypted.
 - Pairing link: lanAddress = a, vpnAddresses = [t] with an empty name (or empty if there is no t), internetAddress = w, fingerprint = f, hostName = n,
   mode = defaultMode. pcId is filled from the first message type 5 that carries "id".
 - Connect by ID: pcId = the ID typed, fingerprint = the one seen in the TLS handshake (see CONNECT BY ID),
   the address that worked goes into the field for the chosen mode, hostName from the discovery answer (or
   "PC <ID>").
-- If a PC with the same fingerprint is already saved, update it instead of adding a second one.
+- If a PC with the same fingerprint is already saved, update it instead of adding a second one (keep its
+  favorite, and its name if the user renamed it).
+- PCs saved by an older version of this app stay: a missing favorite is false, a missing lastConnected is 0.
 - Each token is created with SecureRandom right before the hello that sends it, and only saved after the
   PC answers status 0 (and, for a login, after M2 checked out).
 - Encrypt every token with an AES-256-GCM key kept in the Android Keystore (KeyGenParameterSpec, alias
@@ -111,8 +223,8 @@ added by QR from an older PC app), hostName, fingerprint (64 hex), lanAddress ("
 CONNECTION (TLS 1.3 with a pinned certificate)
 ==================================================
 
-0. ROUTES. The route comes from the PC's saved mode (or, for a new connection by ID, the switch on the
-   home screen), chosen by hand:
+0. ROUTES. The route comes from the PC's saved mode (or, for a new connection by ID, the network switch in the
+   CONNECT PANEL), chosen by hand:
    - "l": only lanAddress (connect timeout 3 s). "t": only vpnAddresses, one after the other
      in the saved order (4 s each, 6 s if there is just one). "i": only internetAddress
      (8 s). Never fall back to another route in these modes, and do not skip the chosen route because of
@@ -157,7 +269,7 @@ CONNECTION (TLS 1.3 with a pinned certificate)
    - Ask to connect and Log in: see CONNECT BY ID (hello kinds 3 and 4).
 6. Read the 5-byte reply: ASCII "RPH3" then a status byte.
    - 0 = OK. Continue. (If pairing, save the pairing now.)
-   - 1 = "The PC doesn't know this phone any more. Remove it from Your PCs and connect again."
+   - 1 = "The PC doesn't know this phone any more. Remove it from the home screen and connect again."
    - 2 = "The PC isn't in pairing mode. In Remote Play on the PC click 'Show QR code' and scan the new code."
    - 3 after a login = "Wrong username, PIN or password." (after pairing: the text below)
    - 5 = "The request was declined on the PC."
@@ -179,7 +291,7 @@ CONNECT BY ID (Ask to connect, Log in with PIN or password)
 A. FIND THE PC BY ITS ID
    - Home Wi-Fi ("l") and Auto: send the UDP datagram ASCII "RPHD1?" + the 9 ID digits to port 47900 at
      255.255.255.255 and at the Wi-Fi network's broadcast address (from ConnectivityManager LinkProperties:
-     the IPv4 LinkAddress of the active Wi-Fi network, host bits set to 1). Use a DatagramSocket with
+     the IPv4 LinkAddress of the Wi-Fi network, found and bound as in NEARBY, host bits set to 1). Use a DatagramSocket with
      broadcast = true. Wait 1 s for an answer; send up to 3 times.
    - VPN ("t"): send the same datagram (unicast) to the typed address, or to every saved VPN address, port 47900
      (or the port given), 3 tries of 1.5 s. The first answer wins.
@@ -271,7 +383,7 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
   If there is neither, keep the saved list.
   routes lists the routes the PC allows as letters: l = home Wi-Fi, t = VPN, i = internet (e.g. "lt").
   Save it as allowedRoutes and, from then on, skip routes whose letter is missing (if it was never received,
-  try all). Show the allowed routes on the paired home screen. This keeps
+  try all). The CONNECTION CHECK shows them. This keeps
   the routes up to date without pairing again (for example when the home internet address changes).
   The PC also starts at a lower quality when the phone connects over a VPN or the internet; nothing
   to do on the phone for that.
