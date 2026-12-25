@@ -30,6 +30,28 @@ pub fn server_config(id: &HostIdentity) -> Result<Arc<ServerConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
+/// The phone's side of a session, as the stream loop sees it: directly over TLS, or handed
+/// through the Windows service (see `service`).
+pub trait Channel {
+    /// Sends one whole message, blocking until it is on its way.
+    fn send(&mut self, message: &[u8]) -> io::Result<()>;
+    /// Appends whatever has arrived to `out` without waiting. `Ok(false)` = the phone left.
+    fn poll_read(&mut self, out: &mut Vec<u8>) -> io::Result<bool>;
+    fn close(&mut self);
+}
+
+impl Channel for TlsChannel {
+    fn send(&mut self, message: &[u8]) -> io::Result<()> {
+        TlsChannel::send(self, message)
+    }
+    fn poll_read(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        TlsChannel::poll_read(self, out)
+    }
+    fn close(&mut self) {
+        TlsChannel::close(self)
+    }
+}
+
 pub struct TlsChannel {
     sock: TcpStream,
     conn: ServerConnection,
@@ -140,7 +162,7 @@ impl TlsChannel {
         }
     }
 
-    pub fn close(mut self) {
+    pub fn close(&mut self) {
         self.conn.send_close_notify();
         let _ = self.flush();
     }

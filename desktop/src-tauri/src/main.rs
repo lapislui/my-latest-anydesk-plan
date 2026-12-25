@@ -15,8 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qrcode::render::svg;
 use qrcode::QrCode;
-use rph_host::identity::{self, PairedDevices};
-use rph_host::accounts::{AccountInfo, Accounts, Kind};
+use rph_host::identity;
+use rph_host::accounts::{AccountInfo, Kind};
+use rph_host::service::{store, DeviceInfo};
 use rph_host::{discovery, displays, files, gamepad, library};
 use rph_host::{firewall, Command, Engine, Event};
 use serde::Serialize;
@@ -70,7 +71,7 @@ struct Status {
 
 #[derive(Serialize, Clone)]
 struct VpnRow {
-    name: &'static str,
+    name: String,
     /// IP:port.
     address: String,
     /// A phone can join this VPN.
@@ -171,6 +172,10 @@ fn main() {
             add_game,
             remove_game,
             launch_game,
+            secure_state,
+            secure_turn_on,
+            secure_turn_off,
+            secure_allow,
         ])
         .setup(move |app| {
             build_tray(app.handle())?;
@@ -264,7 +269,7 @@ fn start_engine(app: &AppHandle) {
     let count = displays::list().len().max(1);
     update(app, |s| *s = Status { state: "starting".into(), displays: count, ..Status::default() });
     let handle = app.clone();
-    let engine = Engine::start(cfg, move |event| on_event(&handle, event));
+    let engine = Engine::start_app(cfg, move |event| on_event(&handle, event));
     *shared.engine.lock().unwrap() = Some(engine);
 }
 
@@ -438,16 +443,15 @@ fn disconnect(app: AppHandle) {
     send(&app, Command::Disconnect);
 }
 
-#[tauri::command]
-fn list_phones() -> Result<Vec<String>, String> {
-    PairedDevices::load(&identity::data_dir()).map(|d| d.names()).map_err(|e| e.to_string())
+#[tauri::command(async)]
+fn list_phones() -> Result<Vec<DeviceInfo>, String> {
+    store::devices()
 }
 
-#[tauri::command]
-fn remove_phone(app: AppHandle, index: usize) -> Result<Vec<String>, String> {
-    let mut devices = PairedDevices::load(&identity::data_dir()).map_err(|e| e.to_string())?;
-    let name = devices.names().get(index).cloned();
-    devices.remove(index).map_err(|e| e.to_string())?;
+#[tauri::command(async)]
+fn remove_phone(app: AppHandle, id: String) -> Result<Vec<DeviceInfo>, String> {
+    let name = store::devices()?.into_iter().find(|d| d.id == id).map(|d| d.name);
+    let left = store::remove_device(&id)?;
     if let Some(name) = name {
         log_line(&app, format!("removed {name}; it must pair again to connect"));
         let connected = app.state::<Shared>().status.lock().unwrap().phone.clone();
@@ -455,7 +459,75 @@ fn remove_phone(app: AppHandle, index: usize) -> Result<Vec<String>, String> {
             send(&app, Command::Disconnect);
         }
     }
-    Ok(devices.names())
+    Ok(left)
+}
+
+/// Lock screen and admin prompt control: "off", "on", "update" (older than this app) or
+/// "unsupported" (not Windows).
+#[tauri::command(async)]
+fn secure_state() -> &'static str {
+    #[cfg(windows)]
+    {
+        use rph_host::service::setup::{state, State};
+        match state() {
+            State::Off => "off",
+            State::On => "on",
+            State::Outdated => "update",
+        }
+    }
+    #[cfg(not(windows))]
+    "unsupported"
+}
+
+/// Turns it on (or updates it) and allows the devices in `ids`. Ok(false) = the user said no to
+/// the Windows prompt. The engine stops meanwhile: the service takes over its port.
+#[tauri::command(async)]
+fn secure_turn_on(app: AppHandle, ids: Vec<String>) -> Result<bool, String> {
+    change_service(&app, "lock screen control is on", || {
+        #[cfg(windows)]
+        return rph_host::service::setup::turn_on(&ids);
+        #[cfg(not(windows))]
+        Err(format!("only available on Windows ({} devices)", ids.len()))
+    })
+}
+
+#[tauri::command(async)]
+fn secure_turn_off(app: AppHandle) -> Result<bool, String> {
+    change_service(&app, "lock screen control is off", || {
+        #[cfg(windows)]
+        return rph_host::service::setup::turn_off();
+        #[cfg(not(windows))]
+        Err("only available on Windows".into())
+    })
+}
+
+fn change_service(app: &AppHandle, done: &str, change: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+    stop_engine(app);
+    let result = change();
+    if let Ok(true) = result {
+        log_line(app, done.into());
+    }
+    start_engine(app);
+    let _ = app.emit("phones-changed", ());
+    result
+}
+
+/// Allows one device on the lock screen and admin prompts, or stops allowing it. Allowing shows
+/// a Windows prompt; Ok(false) = the user said no.
+#[tauri::command(async)]
+fn secure_allow(app: AppHandle, id: String, on: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use rph_host::service::{client, setup, Request};
+        let done = if on { setup::allow(&id)? } else { client::ask(Request::SetFull { id, on: false }).map(|_| true)? };
+        let _ = app.emit("phones-changed", ());
+        Ok(done)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, id, on);
+        Err("only available on Windows".into())
+    }
 }
 
 #[tauri::command]
@@ -601,26 +673,24 @@ fn unlock_access(app: AppHandle) -> Result<bool, String> {
 #[tauri::command(async)]
 fn list_accounts(app: AppHandle) -> Result<Vec<AccountInfo>, String> {
     require_unlock(&app)?;
-    Accounts::load(&identity::data_dir()).map(|a| a.list()).map_err(|e| e.to_string())
+    store::accounts()
 }
 
 #[tauri::command(async)]
 fn set_account(app: AppHandle, user: String, kind: String, secret: String) -> Result<Vec<AccountInfo>, String> {
     require_unlock(&app)?;
     let kind = if kind == "pin" { Kind::Pin } else { Kind::Password };
-    let mut a = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string())?;
-    a.set(&user, kind, &secret)?;
+    let list = store::set_account(&user, kind, &secret)?;
     log_line(&app, format!("account {} saved", user.trim()));
-    Ok(a.list())
+    Ok(list)
 }
 
 #[tauri::command(async)]
 fn remove_account(app: AppHandle, user: String) -> Result<Vec<AccountInfo>, String> {
     require_unlock(&app)?;
-    let mut a = Accounts::load(&identity::data_dir()).map_err(|e| e.to_string())?;
-    a.remove(&user)?;
+    let list = store::remove_account(&user)?;
     log_line(&app, format!("account {} removed", user.trim()));
-    Ok(a.list())
+    Ok(list)
 }
 
 #[tauri::command(async)]

@@ -13,6 +13,9 @@ pub enum CapturePath {
     /// Frames are copied to system memory and converted to NV12 before NVENC.
     /// Costs a few milliseconds but works across GPUs.
     Copy,
+    /// Like `Copy`, but encoded on the processor (H.264 only). For the lock screen when the
+    /// graphics card's encoder isn't available there.
+    Software,
 }
 
 impl fmt::Display for CapturePath {
@@ -21,6 +24,7 @@ impl fmt::Display for CapturePath {
             CapturePath::Auto => "auto",
             CapturePath::Direct => "direct",
             CapturePath::Copy => "copy",
+            CapturePath::Software => "software",
         };
         f.write_str(s)
     }

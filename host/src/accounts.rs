@@ -42,7 +42,7 @@ impl Account {
 }
 
 /// What the PC app shows (no salts or verifiers).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
     pub user: String,
     pub kind: Kind,
@@ -91,6 +91,20 @@ impl Accounts {
 
     pub fn find(&self, user: &str) -> Option<&Account> {
         self.list.iter().find(|a| a.user.eq_ignore_ascii_case(user.trim()))
+    }
+
+    /// The accounts as stored: verifiers, never PINs or passwords.
+    pub fn all(&self) -> &[Account] {
+        &self.list
+    }
+
+    /// Adds an account taken from another store, unless the name is in use.
+    pub fn import(&mut self, account: Account) -> io::Result<()> {
+        if check_user(&account.user).is_err() || self.find(&account.user).is_some() {
+            return Ok(());
+        }
+        self.list.push(account);
+        self.save()
     }
 
     /// Adds an account, or replaces the PIN/password of an existing one with the same name.

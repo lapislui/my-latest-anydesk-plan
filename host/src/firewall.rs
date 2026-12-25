@@ -189,8 +189,12 @@ pub fn install(port: u16, routes: Routes) -> Result<(), String> {
 /// something is off.
 pub fn ensure(port: u16, routes: Routes, vpns: &[Vpn], log: &dyn Fn(String)) {
     if !imp::rule_ok(port, routes, vpns) {
-        log("updating the firewall rule: click Yes on the Windows prompt".into());
-        match imp::request_install(port, routes) {
+        if !crate::service::is_service_process() {
+            log("updating the firewall rule: click Yes on the Windows prompt".into());
+        }
+        // The Windows service already has the rights; the app has to ask for them.
+        let result = if crate::service::is_service_process() { imp::install(port, routes, vpns) } else { imp::request_install(port, routes) };
+        match result {
             Ok(()) if imp::rule_ok(port, routes, vpns) => {
                 log(format!("firewall rule set: this program only, Private networks, allowing {routes}"));
                 for v in vpns {

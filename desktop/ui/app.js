@@ -193,27 +193,82 @@ function toast(msg) {
 }
 
 async function renderPhones(list) {
-  const names = list || (await invoke("list_phones").catch(() => []));
+  const phones = list || (await invoke("list_phones").catch(() => []));
   const fill = (box, items) => {
     box.innerHTML = "";
-    items.forEach((name, index) => {
+    items.forEach(({ id, name, full }) => {
       box.append(makeCard({
         name,
-        meta: "Paired device",
+        meta: full ? "Paired · lock screen allowed" : "Paired device",
         icon: PHONE_ICON,
         background: shade(name),
         menu: [["Remove", async () => {
           if (!confirm(`Remove ${name}? It will have to pair again.`)) return;
-          renderPhones(await invoke("remove_phone", { index }));
+          renderPhones(await invoke("remove_phone", { id }));
         }]],
       }));
     });
   };
-  fill($("phones"), names);
-  fill($("recent-phones"), names.slice(0, 6));
-  $("no-phones").hidden = names.length > 0;
-  $("no-recent").hidden = names.length > 0;
+  fill($("phones"), phones);
+  fill($("recent-phones"), phones.slice(0, 6));
+  $("no-phones").hidden = phones.length > 0;
+  $("no-recent").hidden = phones.length > 0;
+  renderSecure(phones);
 }
+
+// Lock screen and admin prompts: off until turned on, then per device.
+async function renderSecure(phones) {
+  const state = await invoke("secure_state").catch(() => "unsupported");
+  const on = state === "on" || state === "update";
+  $("secure-on").hidden = state !== "off";
+  $("secure-off").hidden = !on;
+  $("secure-update").hidden = state !== "update";
+  $("secure-box").hidden = state === "unsupported";
+  $("secure-text").textContent = {
+    off: "Off. Your phone can't use the lock screen, sign in after a restart, or answer admin prompts. Tick the devices that may, then turn it on. Windows asks you once to confirm.",
+    on: "On. Ticked devices can unlock this PC with its Windows PIN or password, sign in after a restart, and answer admin prompts.",
+    update: "On, but from an older version of this app. Press Update; Windows asks you to confirm.",
+    unsupported: "Only available on Windows.",
+  }[state];
+  $("secure-title").textContent = on ? "Devices that may" : "Devices to allow";
+  $("secure-none").hidden = phones.length > 0;
+  const box = $("secure-devices");
+  const ticked = new Set([...box.querySelectorAll("input:checked")].map((i) => i.value));
+  box.innerHTML = "";
+  phones.forEach(({ id, name, full }) => {
+    const label = document.createElement("label");
+    label.className = "check";
+    const tick = document.createElement("input");
+    tick.type = "checkbox";
+    tick.value = id;
+    tick.checked = on ? full : ticked.has(id);
+    if (on) tick.onchange = () => secureChange(tick.checked ? "Waiting for the Windows prompt…" : "Saving…", "secure_allow", { id, on: tick.checked });
+    label.append(tick, ` ${name}`);
+    box.append(label);
+  });
+}
+
+async function secureChange(waiting, command, args) {
+  const controls = document.querySelectorAll("#tab-access button[id^=secure], #secure-devices input");
+  controls.forEach((c) => (c.disabled = true));
+  $("secure-msg").textContent = waiting;
+  try {
+    const done = await invoke(command, args);
+    $("secure-msg").textContent = done ? "Done." : "Nothing changed: the Windows prompt wasn't confirmed.";
+  } catch (err) {
+    $("secure-msg").textContent = String(err);
+  }
+  controls.forEach((c) => (c.disabled = false));
+  renderPhones();
+}
+const tickedDevices = () => [...document.querySelectorAll("#secure-devices input:checked")].map((i) => i.value);
+$("secure-on").onclick = () => {
+  const ids = tickedDevices();
+  if (!ids.length) return ($("secure-msg").textContent = "Tick at least one device first.");
+  secureChange("Waiting for the Windows prompt…", "secure_turn_on", { ids });
+};
+$("secure-update").onclick = () => secureChange("Waiting for the Windows prompt…", "secure_turn_on", { ids: [] });
+$("secure-off").onclick = () => secureChange("Waiting for the Windows prompt…", "secure_turn_off", {});
 
 function appendLog(line) {
   const pre = $("log");

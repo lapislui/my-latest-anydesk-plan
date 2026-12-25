@@ -28,19 +28,35 @@ jobs:
           grep ddagrab <<< "$filters"
           grep h264_nvenc <<< "$encoders"
           rm -rf ffmpeg.zip ffmpeg-dl
+          # The service setup refuses any other ffmpeg.exe.
+          echo "RPH_FFMPEG_SHA256=$(sha256sum ffmpeg.exe | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Test (host + app)
         run: |
           cargo test --release --manifest-path ../../host/Cargo.toml
           cargo test --release
 
+      - name: Lock screen service
+        run: |
+          cargo build --release --bin remote-play-service --manifest-path ../../host/Cargo.toml
+          cp ../../host/target/release/remote-play-service.exe .
+
+      - name: Test the service (installs it, locks this machine, removes it)
+        working-directory: host
+        timeout-minutes: 8
+        env:
+          RPH_SERVICE_TEST: "1"
+        run: |
+          cp ../desktop/src-tauri/{remote-play-service,ffmpeg}.exe .
+          cargo test --release --test service_windows -- --nocapture
+
       - name: Build installer
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config '{"bundle":{"resources":{"ffmpeg.exe":"ffmpeg.exe"}}}'
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config '{"bundle":{"resources":{"ffmpeg.exe":"ffmpeg.exe","remote-play-service.exe":"remote-play-service.exe"}}}'
 
       - name: Portable folder
         run: |
           mkdir -p ../../dist/RemotePlay
-          cp target/release/remote-play.exe ffmpeg.exe ../../dist/RemotePlay/
+          cp target/release/remote-play.exe ffmpeg.exe remote-play-service.exe ../../dist/RemotePlay/
 
       - uses: actions/upload-artifact@v4
         with:

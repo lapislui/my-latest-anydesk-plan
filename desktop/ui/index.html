@@ -152,6 +152,20 @@
 
     <!-- Access -->
     <section class="panel" id="tab-access" hidden>
+      <h3 class="section">Lock screen and admin prompts
+        <span class="grow"></span>
+        <button id="secure-update" class="small" hidden>Update</button>
+        <button id="secure-on" class="small" hidden>Turn on</button>
+        <button id="secure-off" class="outline small" hidden>Turn off</button>
+      </h3>
+      <p class="sub" id="secure-text">Checking…</p>
+      <div class="box" id="secure-box" hidden>
+        <h4 id="secure-title">Devices that may</h4>
+        <div id="secure-devices"></div>
+        <p class="sub" id="secure-none" hidden>No paired devices yet. Pair a phone first.</p>
+      </div>
+      <p class="sub" id="secure-msg"></p>
+
       <h3 class="section">Who can connect by ID
         <span class="grow"></span>
         <button id="unlock" class="small">Unlock with Windows Hello</button>

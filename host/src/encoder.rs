@@ -114,8 +114,11 @@ pub fn ffmpeg_args(cfg: &Config, path: CapturePath) -> Vec<String> {
         CapturePath::Direct | CapturePath::Auto => capture,
         // Copy to system memory, convert to NV12, then upload to NVENC. Works when the
         // screen is on a different GPU than the encoder (hybrid-graphics laptops).
-        CapturePath::Copy => format!("{capture},hwdownload,format=bgra,format=nv12"),
+        CapturePath::Copy | CapturePath::Software => format!("{capture},hwdownload,format=bgra,format=nv12"),
     };
+    if path == CapturePath::Software {
+        return software_args(cfg, &filter);
+    }
     let bitrate = format!("{}M", cfg.bitrate_mbps);
     // VBV of about one frame keeps every frame small, which is what keeps latency low.
     let vbv_kbits = (cfg.bitrate_mbps * 1000 / cfg.fps).max(1);
@@ -136,6 +139,26 @@ pub fn ffmpeg_args(cfg: &Config, path: CapturePath) -> Vec<String> {
         "-bufsize", &format!("{vbv_kbits}k"),
         "-bf", "0", "-g", &gop,
         "-profile:v", profile,
+        "-flush_packets", "1",
+        "-f", "flv", "pipe:1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// H.264 on the processor, for the lock screen when NVENC doesn't work there.
+fn software_args(cfg: &Config, filter: &str) -> Vec<String> {
+    let bitrate = format!("{}M", cfg.bitrate_mbps);
+    let vbv = format!("{}k", (cfg.bitrate_mbps * 1000 / cfg.fps).max(1));
+    let gop = (cfg.fps * 2).to_string();
+    [
+        "-hide_banner", "-loglevel", "warning",
+        "-fflags", "nobuffer", "-flags", "low_delay",
+        "-filter_complex", filter,
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-b:v", &bitrate, "-maxrate", &bitrate, "-bufsize", &vbv,
+        "-g", &gop, "-pix_fmt", "yuv420p",
         "-flush_packets", "1",
         "-f", "flv", "pipe:1",
     ]
@@ -171,6 +194,14 @@ mod tests {
         assert!(args.contains(&"hevc_nvenc".to_string()));
         let i = args.iter().position(|a| a == "-profile:v").unwrap();
         assert_eq!(args[i + 1], "main");
+    }
+
+    #[test]
+    fn software_path_needs_no_graphics_card() {
+        let cfg = Config { codec: Codec::Hevc, ..Config::default() };
+        let args = ffmpeg_args(&cfg, CapturePath::Software);
+        assert!(args.contains(&"libx264".to_string()));
+        assert!(!args.iter().any(|a| a.contains("nvenc")));
     }
 
     #[test]

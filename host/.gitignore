@@ -1,1 +1,3 @@
 target/
+*.exe
+lock.h264

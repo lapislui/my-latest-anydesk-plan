@@ -85,6 +85,32 @@ impl PairedDevices {
         self.entries.iter().map(|(_, n)| n.clone()).collect()
     }
 
+    /// (id, name) in pairing order. The id is the token's hash, which is safe to show and store.
+    pub fn list(&self) -> &[(String, String)] {
+        &self.entries
+    }
+
+    /// Forgets the phone with this id. Returns false if there is none.
+    pub fn remove_id(&mut self, id: &str) -> io::Result<bool> {
+        match self.entries.iter().position(|(h, _)| h == id) {
+            Some(i) => self.remove(i),
+            None => Ok(false),
+        }
+    }
+
+    /// Adds a phone by its id, as listed by `list` (moving phones between stores).
+    pub fn add_id(&mut self, id: &str, name: &str) -> io::Result<()> {
+        let id = id.to_ascii_lowercase();
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other("bad device id"));
+        }
+        if self.entries.iter().any(|(h, _)| *h == id) {
+            return Ok(());
+        }
+        self.entries.push((id, clean_name(name)));
+        self.save()
+    }
+
     /// Forgets one phone. Returns false if `index` is out of range.
     pub fn remove(&mut self, index: usize) -> io::Result<bool> {
         if index >= self.entries.len() {
@@ -97,7 +123,7 @@ impl PairedDevices {
 
     /// Returns the phone's name if `token` belongs to a paired phone.
     pub fn find(&self, token: &[u8]) -> Option<&str> {
-        let h = hex(digest(&SHA256, token).as_ref());
+        let h = token_id(token);
         // Compare every entry in full so timing does not reveal which entry was close.
         let mut found = None;
         for (hash, name) in &self.entries {
@@ -109,15 +135,7 @@ impl PairedDevices {
     }
 
     pub fn add(&mut self, token: &[u8], name: &str) -> io::Result<()> {
-        let clean: String = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(40)
-            .collect::<String>()
-            .trim()
-            .to_string();
-        let name = if clean.is_empty() { "phone".to_string() } else { clean };
-        self.entries.push((hex(digest(&SHA256, token).as_ref()), name));
+        self.entries.push((token_id(token), clean_name(name)));
         self.save()
     }
 
@@ -138,6 +156,19 @@ impl PairedDevices {
             fs::create_dir_all(parent)?;
         }
         write_private(&self.path, text.as_bytes())
+    }
+}
+
+/// A device's id: the hash of its secret token.
+pub fn token_id(token: &[u8]) -> String {
+    hex(digest(&SHA256, token).as_ref())
+}
+
+fn clean_name(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+    match clean.trim() {
+        "" => "phone".to_string(),
+        c => c.to_string(),
     }
 }
 
