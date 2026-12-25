@@ -21,7 +21,9 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 6. Phase 5: game library: Steam and Epic scan, games added by hand, cover art on the phone, start from the phone (built, testing)
 7. Phase 6: polish: file transfer both ways, monitor switching from the phone (built, testing)
 
-Not built (each needs a separate Windows driver or service, so they stay out for now): a virtual display that matches the phone's screen, muting the PC speakers while streaming, and controlling UAC prompts or the lock screen.
+8. Lock screen and admin prompts: a Windows service that lets devices you choose unlock the PC, sign in after a restart and answer admin prompts (built, testing). Design: [docs/service-design.md](docs/service-design.md)
+
+Not built (each needs its own Windows driver, so they stay out for now): a virtual display that matches the phone's screen, and muting the PC speakers while streaming.
 
 ## Running it
 
@@ -67,12 +69,13 @@ The phone tries three routes in order: home Wi-Fi, then your VPN, then a port on
 - Toolbar → Games: installed Steam and Epic games plus ones added in the PC app; tap to start.
 - Toolbar → Send file: files go to `Downloads\Remote Play` on the PC. PC app → Send a file to the phone: files go to `Download/Remote Play` on the phone.
 - Toolbar → Monitor: switch between the PC's monitors.
+- Lock screen, sign-in after a restart and admin prompts: off until you turn it on. PC app → Who can connect → **Lock screen and admin prompts**: tick the devices, press **Turn on**, confirm the Windows prompt.
 
 ### Settings (PC app)
 
 Control, sound, clipboard, gamepad and start-with-Windows switches; connection routes; quality (Mbit/s), frame rate, monitor, video codec (H.264 / H.265), port, capture path, custom ffmpeg path. Saved in `%APPDATA%\RemotePlay\settings.json`. The activity log is also written to `%APPDATA%\RemotePlay\remote-play.log`.
 
-Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that folder to reset everything.
+Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that folder to reset everything. While lock screen control is on, the host data is in `C:\Program Files\Remote Play Service\data` instead, open to administrators only; turning it off moves the data back.
 
 ### Console host (optional)
 
@@ -84,7 +87,7 @@ Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that fold
 - **"The PC doesn't know this phone"**: it was removed in the PC app. Click **Show QR code** and scan again.
 - **"This PC runs a different version"**: the phone app and PC app speak different protocol versions. Update both.
 - **No frames from the direct path**: normal on hybrid-graphics laptops; it falls back to the copy path automatically.
-- **Clicks don't reach one window**: Windows blocks input into programs running as administrator (and UAC prompts) unless Remote Play also runs as administrator.
+- **Clicks don't reach one window**: Windows blocks input into programs running as administrator (and admin prompts). Turning on **Lock screen and admin prompts** covers the prompts; a program that already runs as administrator still needs Remote Play started as administrator.
 - **Game doesn't react to the gamepad**: the PC app's Game controller box must say Ready. If it asks for the driver, install ViGEmBus and click "check again".
 - **Connection timed out**: PC and phone on different Wi-Fi, the network is set to Public, or you clicked No on the permission prompt (restart the app to be asked again).
 
