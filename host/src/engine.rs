@@ -21,8 +21,8 @@ use crate::reach::{self, Guard, RouterPort, RouterState};
 use crate::vpn::{self, Via, Vpn};
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
-use crate::config::{CapturePath, Config, Routes};
-use crate::encoder::Encoder;
+use crate::config::{Chip, Config, Routes};
+use crate::encoder::{self, Encoder, Way};
 use crate::displays;
 use crate::files::{Inbox, OutPiece, Outbox};
 use crate::flv::EncodedFrame;
@@ -36,9 +36,10 @@ use crate::pointer::{self, PointerWatch};
 use crate::protocol::{self, InMsg};
 use crate::tls::{self, Channel, TlsChannel};
 use crate::typing::{self, TypingWatch};
+use crate::wake::{self, Awake};
 use crate::{desktop, firewall, Log};
 
-/// How long to wait for ffmpeg's first frame before trying the next capture path.
+/// How long to wait for ffmpeg's first frame before trying the next way to get video.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
 /// If no frame arrives for this long mid-stream, the encoder is treated as dead.
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -85,8 +86,8 @@ pub enum Event {
     Paired { name: String },
     Connected { name: String, peer: String },
     Disconnected { name: String, error: Option<String> },
-    /// Sent every 5 s while streaming.
-    Stats { fps: f64, mbps: f64 },
+    /// Sent every 5 s while streaming. `video` says what makes the picture, like "Intel H.264".
+    Stats { fps: f64, mbps: f64, video: String },
     /// Whether virtual game controllers work: "ready", "missing" (ViGEmBus driver) or "off".
     Gamepad { status: String },
     /// A file from the phone was saved at `path`.
@@ -138,9 +139,10 @@ pub trait Front: Send {
 /// What a running session needs from the program around it.
 pub trait SessionHost {
     fn sink(&self) -> Sink;
-    /// Capture path that worked last time, so later sessions skip paths that fail on this PC
-    /// (on hybrid-graphics laptops the direct path always fails).
-    fn known_path(&mut self) -> &mut Option<CapturePath>;
+    /// How video worked last time, so later sessions skip what fails on this PC (on
+    /// hybrid-graphics laptops the direct path always fails). Never the processor: the next
+    /// session gives the graphics chip another chance.
+    fn known_way(&mut self) -> &mut Option<Way>;
     fn pad(&self) -> PadStatus;
     /// Handles a command that does not end the session. Returns it back if it does.
     fn command(&mut self, cmd: Command) -> Option<Command>;
@@ -229,7 +231,7 @@ struct State<'a> {
     address: String,
     fingerprint: String,
     window: Option<PairingWindow>,
-    known_path: Option<CapturePath>,
+    known_way: Option<Way>,
     port: u16,
     routes: Routes,
     router: Option<RouterPort>,
@@ -361,8 +363,8 @@ impl SessionHost for State<'_> {
     fn sink(&self) -> Sink {
         Arc::clone(self.sink)
     }
-    fn known_path(&mut self) -> &mut Option<CapturePath> {
-        &mut self.known_path
+    fn known_way(&mut self) -> &mut Option<Way> {
+        &mut self.known_way
     }
     fn pad(&self) -> PadStatus {
         self.pad
@@ -423,7 +425,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>, mut front: Option<&m
         address,
         fingerprint: id.fingerprint(),
         window: None,
-        known_path: None,
+        known_way: None,
         port: cfg.port,
         routes: cfg.routes,
         router,
@@ -453,10 +455,11 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>, mut front: Option<&m
     }
     st.report_reach();
     log(format!(
-        "settings: {} Mbit/s, {} fps, display {}, capture path {}, sound {}, control {}, clipboard {}",
+        "settings: {} Mbit/s, {} fps, display {}, video chip {}, capture path {}, sound {}, control {}, clipboard {}",
         cfg.bitrate_mbps,
         cfg.fps,
         cfg.display,
+        cfg.encoder.map_or("auto".into(), |c| c.to_string()),
         cfg.path,
         on_off(!cfg.no_audio),
         on_off(!cfg.no_input),
@@ -829,25 +832,35 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
         let s = Arc::clone(&sink);
         Arc::new(move |m| s(Event::Log(m)))
     };
+    let awake = Awake::start();
+    if !desktop::covered() {
+        wake::wake_screen(&log);
+    }
     let mut monitors = displays::list();
     if live.display as usize >= monitors.len().max(1) {
         log(format!("display {} not found; streaming display 0", live.display));
         live.display = 0;
     }
-    let started = match *st.known_path() {
-        Some(p) => start_encoder(&live, Some(p), &log).or_else(|_| start_encoder(&live, None, &log)),
+    let started = match *st.known_way() {
+        Some(w) => start_patiently(&live, w, START_PATIENCE, &log),
         None => start_encoder(&live, None, &log),
     };
-    let (encoder, first, mut path) = started?;
+    let (encoder, first, mut way) = started?;
     // None while the phone doesn't show the picture.
     let mut encoder = Some(encoder);
-    *st.known_path() = Some(path);
+    remember(st, way);
     let pad_status = st.pad();
-    let info = |live: &Config, count: usize| {
-        protocol::stream_info(live.codec.name(), live.display, count.max(1) as u32, pad_status.name())
+    let info = |live: &Config, way: Way, count: usize| {
+        protocol::stream_info(way.codec.name(), live.display, count.max(1) as u32, pad_status.name())
     };
-    if let Err(e) = send_first(ch, &info(&live, monitors.len()), &first, epoch) {
+    if let Err(e) = send_first(ch, &info(&live, way, monitors.len()), &first, epoch) {
         return Err(send_failed(e));
+    }
+    if way.chip == Chip::Processor && cfg.encoder != Some(Chip::Processor) {
+        log(SLOW_NOTICE.into());
+        if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_NOTICE, now_us(epoch), SLOW_NOTICE.as_bytes())) {
+            return Err(send_failed(e));
+        }
     }
 
     let audio = (!cfg.no_audio).then(|| {
@@ -905,7 +918,7 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
                 last_frame = Instant::now();
                 stats.add(&frame);
                 if let Some((fps, mbps)) = stats.take_if_due() {
-                    sink(Event::Stats { fps, mbps });
+                    sink(Event::Stats { fps, mbps, video: format!("{} {}", way.chip, way.codec.label()) });
                 }
             }
             Err(RecvTimeoutError::Timeout) if last_frame.elapsed() <= STALL_TIMEOUT => {}
@@ -935,11 +948,11 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
                     live.display = 0;
                 }
                 injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
-                let (enc, first, p) = restart_encoder(&live, path, &log, &mut restarts)?;
+                let (enc, first, w) = restart_encoder(&live, way, &log, &mut restarts)?;
                 encoder = Some(enc);
-                path = p;
-                *st.known_path() = Some(p);
-                if let Err(e) = send_first(ch, &info(&live, monitors.len()), &first, epoch) {
+                way = w;
+                remember(st, way);
+                if let Err(e) = send_first(ch, &info(&live, way, monitors.len()), &first, epoch) {
                     return Err(send_failed(e));
                 }
                 last_frame = Instant::now();
@@ -968,20 +981,28 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
         }
         if let Some(why) = restart_with.take() {
             drop(encoder.take());
-            let (enc, first, p) = match start_encoder(&live, Some(path), &log) {
+            if why == "video" && !desktop::covered() {
+                wake::wake_screen(&log); // it may have gone to sleep while nobody watched
+                monitors = displays::list();
+                if live.display as usize >= monitors.len().max(1) {
+                    live.display = 0;
+                }
+                injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
+            }
+            let (enc, first, w) = match start_encoder(&live, Some(way), &log) {
                 Ok(r) => r,
                 Err(_) if desktop::covered() => {
                     covered = Some(Covered::new()); // locked again just now
                     continue;
                 }
-                Err(_) => restart_encoder(&live, path, &log, &mut restarts)?,
+                Err(_) => restart_encoder(&live, way, &log, &mut restarts)?,
             };
             encoder = Some(enc);
-            path = p;
+            way = w;
             if why == "display" {
                 log(format!("now streaming display {}", live.display));
             }
-            if let Err(e) = send_first(ch, &info(&live, monitors.len()), &first, epoch) {
+            if let Err(e) = send_first(ch, &info(&live, way, monitors.len()), &first, epoch) {
                 return Err(send_failed(e));
             }
             last_frame = Instant::now();
@@ -1151,6 +1172,7 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
                     }
                 }
                 InMsg::Video(false) => {
+                    awake.watching(false);
                     if encoder.take().is_some() {
                         log("phone's screen is off or shows another app: video paused, sound goes on".into());
                     }
@@ -1158,6 +1180,7 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
                     covered = None;
                 }
                 InMsg::Video(true) => {
+                    awake.watching(true);
                     if encoder.is_none() {
                         covered = None;
                         restart_with = Some("video");
@@ -1202,6 +1225,15 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
         st.tick();
     }
 }
+
+/// Keeps a way for later sessions, see `SessionHost::known_way`.
+fn remember(st: &mut dyn SessionHost, way: Way) {
+    if way.is_hardware() {
+        *st.known_way() = Some(way);
+    }
+}
+
+const SLOW_NOTICE: &str = "This PC's graphics chip can't compress video, so the processor does it: 30 frames a second, at most 1080p. A graphics driver update may help.";
 
 const COVERED_NOTICE: &str = "The PC is at its lock screen or shows an admin prompt. To use those from here, open Remote Play on the PC: Who can connect > Lock screen and admin prompts.";
 
@@ -1258,34 +1290,27 @@ pub(crate) fn send_first(ch: &mut dyn Channel, info: &[u8], frame: &EncodedFrame
     send_frame(ch, frame, epoch)
 }
 
-/// Tries each capture path in turn and returns the first that produces a frame, and its path.
-/// `known` is a path that already worked this session; it is tried alone.
-pub(crate) fn start_encoder(cfg: &Config, known: Option<CapturePath>, log: &Log) -> Result<(Encoder, EncodedFrame, CapturePath), String> {
-    let paths: &[CapturePath] = match (known, cfg.path) {
-        (Some(CapturePath::Direct), _) => &[CapturePath::Direct],
-        (Some(CapturePath::Copy), _) => &[CapturePath::Copy],
-        (Some(CapturePath::Software), _) => &[CapturePath::Software],
-        (_, CapturePath::Auto) => &[CapturePath::Direct, CapturePath::Copy],
-        (_, CapturePath::Direct) => &[CapturePath::Direct],
-        (_, CapturePath::Copy) => &[CapturePath::Copy],
-        (_, CapturePath::Software) => &[CapturePath::Software],
-    };
-    for (i, path) in paths.iter().enumerate() {
-        let enc = Encoder::start(cfg, *path, Arc::clone(log))?;
+/// Tries the ways to get video in turn and returns the first that produces a frame, and its way.
+/// `known` is a way that already worked; it is tried alone.
+pub(crate) fn start_encoder(cfg: &Config, known: Option<Way>, log: &Log) -> Result<(Encoder, EncodedFrame, Way), String> {
+    match known {
+        Some(way) => try_ways(cfg, &[way], log),
+        None => try_ways(cfg, &encoder::ways(cfg), log),
+    }
+}
+
+fn try_ways(cfg: &Config, ways: &[Way], log: &Log) -> Result<(Encoder, EncodedFrame, Way), String> {
+    for way in ways {
+        let enc = Encoder::start(cfg, *way, Arc::clone(log))?;
         match enc.frames.recv_timeout(FIRST_FRAME_TIMEOUT) {
             Ok(frame) => {
-                log(format!("streaming using the {path} capture path"));
-                return Ok((enc, frame, *path));
+                log(format!("streaming with {way}"));
+                return Ok((enc, frame, *way));
             }
-            Err(_) if i + 1 < paths.len() => {
-                log(format!("no frames from the {path} path; trying the next one"));
-            }
-            Err(_) => {}
+            Err(_) => log(format!("no video from {way}")),
         }
     }
-    Err("no capture path produced video. Check the [ffmpeg] errors; \
-         'ddagrab' needs ffmpeg 6.0+ and 'h264_nvenc' needs an NVIDIA driver"
-        .into())
+    Err("this PC produced no video (see the [ffmpeg] lines; the graphics driver may need an update)".into())
 }
 
 /// Most capture restarts allowed within `RESTART_WINDOW` before the session is ended.
@@ -1293,6 +1318,8 @@ const MAX_RESTARTS: usize = 10;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// While the desktop is unavailable (UAC prompt, lock screen), keep retrying this long.
 const RESTART_PATIENCE: Duration = Duration::from_secs(30);
+/// The same when a session starts, where the phone has no picture yet.
+const START_PATIENCE: Duration = Duration::from_secs(4);
 
 struct Restarts(Vec<Instant>);
 
@@ -1308,22 +1335,29 @@ impl Restarts {
     }
 }
 
-fn restart_encoder(
-    cfg: &Config,
-    path: CapturePath,
-    log: &Log,
-    restarts: &mut Restarts,
-) -> Result<(Encoder, EncodedFrame, CapturePath), String> {
+fn restart_encoder(cfg: &Config, way: Way, log: &Log, restarts: &mut Restarts) -> Result<(Encoder, EncodedFrame, Way), String> {
     if !restarts.allow() {
         return Err(format!("screen capture failed {MAX_RESTARTS} times in a minute (see the [ffmpeg] lines)"));
     }
+    start_patiently(cfg, way, RESTART_PATIENCE, log).map_err(|e| format!("screen capture could not restart: {e}"))
+}
+
+/// Starts video on a PC where `way` worked before. If it fails now, that is usually for a moment
+/// (a game going fullscreen, a monitor waking up), so another chip, or the slow mode on the
+/// processor, gets its turn only after `patience`.
+fn start_patiently(cfg: &Config, way: Way, patience: Duration, log: &Log) -> Result<(Encoder, EncodedFrame, Way), String> {
     let since = Instant::now();
     loop {
-        // Try the path that worked first; if the screen setup changed, try all of them.
-        match start_encoder(cfg, Some(path), log).or_else(|_| start_encoder(cfg, None, log)) {
-            Ok(r) => return Ok(r),
-            Err(e) if since.elapsed() > RESTART_PATIENCE => return Err(format!("screen capture could not restart: {e}")),
-            Err(_) => thread::sleep(Duration::from_secs(1)),
+        // The way that worked first; if the screen setup changed, the chip's other ways.
+        if let Ok(r) = start_encoder(cfg, Some(way), log) {
+            return Ok(r);
+        }
+        let last = since.elapsed() > patience;
+        let mut others = encoder::ways(cfg);
+        others.retain(|w| *w != way && (last || w.chip == way.chip));
+        match try_ways(cfg, &others, log) {
+            Err(_) if !last => thread::sleep(Duration::from_secs(1)),
+            result => return result,
         }
     }
 }

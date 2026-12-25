@@ -228,6 +228,15 @@
               <option value="hevc">H.265 (sharper on slow Wi-Fi / data)</option>
             </select>
           </label>
+          <label>Video chip
+            <select name="encoder">
+              <option value="auto">Automatic</option>
+              <option value="nvidia">NVIDIA</option>
+              <option value="intel">Intel</option>
+              <option value="amd">AMD</option>
+              <option value="processor">Processor (slow, 30 fps)</option>
+            </select>
+          </label>
           <label>Port<input type="number" name="port" min="1" max="65535"></label>
           <label>Capture
             <select name="capture_path">

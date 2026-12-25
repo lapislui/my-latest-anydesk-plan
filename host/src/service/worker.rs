@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use super::pipe::{split_data, Frame, Pipe};
 use super::{FromWorker, ServiceConfig, ToWorker};
-use crate::config::{CapturePath, Config};
+use crate::config::{Codec, Config};
 use crate::desktop::{self, Follower};
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, Way};
 use crate::engine::start_encoder;
 use crate::flv::EncodedFrame;
 use crate::input::Injector;
+use crate::wake::{self, Awake};
 use crate::{displays, protocol, Log};
 
 /// How often to look which desktop has the screen.
@@ -44,7 +45,7 @@ pub fn run(pipe_name: &str, normal: bool) -> Result<(), String> {
     let (video, orders) = channel();
     {
         let (pipe, ours, log) = (Arc::clone(&pipe), Arc::clone(&ours), Arc::clone(&log));
-        thread::spawn(move || Video { pipe, ours, log, orders, on: false, cfg: ServiceConfig::default().to_config(), known: None }.run());
+        thread::spawn(move || Video { pipe, ours, log, orders, on: false, cfg: ServiceConfig::default().to_config(), known: None, codec: Codec::H264 }.run());
     }
 
     let (tx, frames) = channel();
@@ -110,8 +111,10 @@ struct Video {
     orders: Receiver<(bool, ServiceConfig)>,
     on: bool,
     cfg: Config,
-    /// Capture path that worked last time.
-    known: Option<CapturePath>,
+    /// How video worked last time.
+    known: Option<Way>,
+    /// Codec of the running video.
+    codec: Codec,
 }
 
 impl Video {
@@ -120,6 +123,7 @@ impl Video {
         let mut last_frame = Instant::now();
         let mut retry_at = Instant::now();
         let mut pause = RETRY;
+        let mut awake: Option<Awake> = None;
         loop {
             match self.orders.try_recv() {
                 Ok((on, config)) => {
@@ -127,6 +131,9 @@ impl Video {
                     if on != self.on || cfg.display != self.cfg.display {
                         encoder = None; // starts again below, with a keyframe
                         retry_at = Instant::now();
+                    }
+                    if cfg.encoder != self.cfg.encoder || cfg.codec != self.cfg.codec {
+                        self.known = None;
                     }
                     (self.on, self.cfg) = (on, cfg);
                     continue; // only the newest order counts
@@ -136,10 +143,12 @@ impl Video {
             }
             if !self.on || !self.ours.load(Ordering::Relaxed) {
                 encoder = None;
+                awake = None;
                 pause = RETRY;
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            awake.get_or_insert_with(Awake::start);
             let Some(e) = &encoder else {
                 if Instant::now() < retry_at {
                     thread::sleep(Duration::from_millis(5));
@@ -148,8 +157,7 @@ impl Video {
                 match self.start() {
                     Ok((e, first)) => {
                         let count = displays::list().len().max(1) as u32;
-                        let codec = if self.known == Some(CapturePath::Software) { "h264" } else { self.cfg.codec.name() };
-                        let info = protocol::stream_info(codec, self.cfg.display, count, "off");
+                        let info = protocol::stream_info(self.codec.name(), self.cfg.display, count, "off");
                         if self.send(protocol::TYPE_STREAM_INFO, &info).is_err() || self.frame(&first).is_err() {
                             return;
                         }
@@ -182,25 +190,16 @@ impl Video {
     }
 
     fn start(&mut self) -> Result<(Encoder, EncodedFrame), String> {
+        wake::wake_screen(&self.log);
         if self.cfg.display as usize >= displays::list().len().max(1) {
             self.cfg.display = 0;
         }
-        let paths = match self.known {
-            Some(p) => vec![p],
-            None => vec![CapturePath::Copy, CapturePath::Software],
-        };
-        self.known = None; // if it fails now, try everything next time
-        let mut problem = String::new();
-        for p in paths {
-            match start_encoder(&self.cfg, Some(p), &self.log) {
-                Ok((e, first, p)) => {
-                    self.known = Some(p);
-                    return Ok((e, first));
-                }
-                Err(e) => problem = e,
-            }
-        }
-        Err(problem)
+        // If it fails now, everything gets a try next time.
+        let known = self.known.take();
+        let (e, first, way) = start_encoder(&self.cfg, known, &self.log)?;
+        self.known = Some(way);
+        self.codec = way.codec;
+        Ok((e, first))
     }
 
     fn frame(&self, f: &EncodedFrame) -> std::io::Result<()> {

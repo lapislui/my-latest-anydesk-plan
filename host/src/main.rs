@@ -94,7 +94,7 @@ fn print_event(e: Event) {
             eprintln!("[host] session with {name} ended: {e}");
             println!("[host] waiting for the next connection");
         }
-        Event::Stats { fps, mbps } => println!("[host] {fps:.1} fps, {mbps:.1} Mbit/s"),
+        Event::Stats { fps, mbps, video } => println!("[host] {fps:.1} fps, {mbps:.1} Mbit/s, {video}"),
         Event::Log(line) if line.starts_with("[ffmpeg]") => eprintln!("{line}"),
         Event::Log(line) if line.starts_with("warning") => eprintln!("[host] {line}"),
         Event::Log(line) => println!("[host] {line}"),

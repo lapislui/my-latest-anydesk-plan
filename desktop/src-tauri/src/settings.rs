@@ -32,6 +32,8 @@ pub struct Settings {
     pub allow_internet: bool,
     /// "h264" or "hevc".
     pub codec: String,
+    /// What compresses the video: "auto", "nvidia", "intel", "amd" or "processor".
+    pub encoder: String,
     /// Let the phone act as an Xbox controller (needs the ViGEmBus driver).
     pub gamepad: bool,
     /// Allow "connect by ID" requests that someone accepts on this PC.
@@ -58,6 +60,7 @@ impl Default for Settings {
             allow_vpn: true,
             allow_internet: true,
             codec: c.codec.name().into(),
+            encoder: "auto".into(),
             gamepad: true,
             allow_requests: true,
             allow_accounts: true,
@@ -97,6 +100,8 @@ impl Settings {
             self.capture_path.clone(),
             "--codec".into(),
             self.codec.clone(),
+            "--encoder".into(),
+            self.encoder.clone(),
         ];
         if !self.ffmpeg.trim().is_empty() {
             args.push("--ffmpeg".into());
@@ -149,6 +154,10 @@ mod tests {
         let h = Settings { codec: "hevc".into(), gamepad: false, ..Settings::default() }.to_config().unwrap();
         assert_eq!(h.codec, rph_host::config::Codec::Hevc);
         assert!(h.no_gamepad);
+        assert_eq!(h.encoder, None);
+        let intel = Settings { encoder: "intel".into(), ..Settings::default() }.to_config().unwrap();
+        assert_eq!(intel.encoder, Some(rph_host::config::Chip::Intel));
+        assert!(Settings { encoder: "voodoo".into(), ..Settings::default() }.to_config().is_err());
         assert!(Settings { codec: "av1".into(), ..Settings::default() }.to_config().is_err());
     }
 

@@ -28,6 +28,7 @@ pub mod srp;
 pub mod tls;
 pub mod typing;
 pub mod vpn;
+pub mod wake;
 
 pub use config::Config;
 pub use engine::{Command, Engine, Event};

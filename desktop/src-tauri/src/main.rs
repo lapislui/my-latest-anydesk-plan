@@ -47,6 +47,8 @@ struct Status {
     phone: Option<String>,
     fps: Option<f64>,
     mbps: Option<f64>,
+    /// What makes the picture, like "Intel H.264".
+    video: Option<String>,
     pairing: Option<Pairing>,
     error: Option<String>,
     /// The VPNs running on this PC, with its address on each.
@@ -342,6 +344,7 @@ fn on_event(app: &AppHandle, event: Event) {
                 s.phone = Some(name);
                 s.fps = None;
                 s.mbps = None;
+                s.video = None;
             });
         }
         Event::Disconnected { name, error } => {
@@ -354,12 +357,14 @@ fn on_event(app: &AppHandle, event: Event) {
                 s.phone = None;
                 s.fps = None;
                 s.mbps = None;
+                s.video = None;
                 s.error = error;
             });
         }
-        Event::Stats { fps, mbps } => update(app, |s| {
+        Event::Stats { fps, mbps, video } => update(app, |s| {
             s.fps = Some(fps);
             s.mbps = Some(mbps);
+            s.video = Some(video);
         }),
         Event::Gamepad { status } => update(app, |s| s.gamepad = Some(status)),
         Event::FileReceived { path } => update(app, |s| s.received = Some(path)),
