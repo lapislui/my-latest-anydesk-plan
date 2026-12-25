@@ -3,7 +3,7 @@ Build (or update) a native Android app in Kotlin with Jetpack Compose, called "R
 Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET and VIBRATE only (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
 
 The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4 and the ID,
-request and PIN/password logins added in PC app 0.5, and the "vpn" address lines added after that). Keep the app's current look (dark background, teal
+request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 and kind 17 added after that; older PC apps simply ignore kind 17). Keep the app's current look (dark background, teal
 accent, the existing logo and fonts) for every new screen. The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
 
 ==================================================
@@ -55,11 +55,7 @@ SCREENS
      RemoteInputView (see INPUT) and show it with AndroidView. Do NOT use TextureView, ExoPlayer, Media3,
      VideoView or WebView.
    - Center the video and letterbox it to its aspect ratio (16:9 video on a 20:9 screen must not stretch).
-   - A small round semi-transparent button in the top-right corner opens a toolbar overlay (a row of icon
-     buttons with text labels, horizontally scrollable if it does not fit) with: Keyboard, Route (shows the connection mode, tap to pick another; see CONNECTION step 0), Mode (shows
-     "Trackpad" or "Direct touch", tap to switch), Gamepad on/off, Games, Send file, Monitor (only when the PC
-     reports more than one monitor; shows "Monitor 1 of 2", tap for the next), Sound on/off, Send clipboard
-     to PC, Stats on/off, Disconnect. The toolbar hides after 4 seconds without use.
+   - One small floating button opens all controls (see SESSION MENU). There is no toolbar.
    - While a file transfer runs, a small bar at the bottom-center shows "Sending <name> 45%" or
      "Receiving <name> 45%" with a Cancel (×) button (see FILES).
    - Stats overlay in the top-left corner when enabled (see STATS).
@@ -142,7 +138,7 @@ CONNECTION (TLS 1.3 with a pinned certificate)
    code had no VPN address. Start Tailscale or ZeroTier on the PC; the address is saved on the next connection."
    Auto-reconnect uses only
    the chosen mode's route (all three in "auto").
-   While streaming, the toolbar has a "Route: <Home Wi-Fi|VPN|Internet|Auto>" button that opens
+   While streaming, the session menu's View panel has a "Connection: <Home Wi-Fi|VPN|Internet|Auto>" row that opens
    the same four choices; picking another one saves it as this PC's mode, disconnects cleanly and connects again with it
    (show "Switching to <mode>…").
 1. Open a plain TCP Socket to the address: the route's connect timeout, TCP_NODELAY on, receive buffer 1 MB, read timeout 10 s.
@@ -292,6 +288,7 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
 - type 12 = result for a file the phone sent: u32 fileId, u8 ok (1 = saved, 0 = failed), then a UTF-8
   message (the path where the PC saved it, or the reason it failed).
 - type 13 = notice: UTF-8 text to show as a short Toast (e.g. "Starting Dota 2").
+- type 14 = typing spot: u16 top, u16 bottom (see KEEP THE TYPING SPOT VISIBLE ABOVE THE KEYBOARD).
 
 ==================================================
 MESSAGES TO THE PC (inside TLS)
@@ -317,6 +314,7 @@ Every message: u8 kind, u16 payloadLength, then the payload.
 | 14   | file end       | u32 fileId                                                              |
 | 15   | monitor        | u8 monitor index to stream (0 = first)                                  |
 | 16   | file cancel    | u32 fileId: stop a transfer in either direction                          |
+| 17   | phone keyboard | u8 open: 1 the on-screen keyboard is open, 0 it closed                  |
 
 Example: a ping is 11 bytes: 01 00 08 then the 8-byte time. A left click is two messages: 04 00 02 01 01 and 04 00 02 01 00.
 
@@ -352,9 +350,10 @@ Direct-touch mode. The phone screen maps onto the PC screen:
 - Touches outside the video rectangle are ignored. Long press = right click at that point. Two-finger drag
   scrolls like trackpad mode.
 
-On-screen keyboard (toolbar "Keyboard"):
+On-screen keyboard (session menu "Keyboard"):
 - RemoteInputView returns true from onCheckIsTextEditor and is focusable in touch mode. "Keyboard" calls
-  requestFocus() and InputMethodManager.showSoftInput(view, 0); tapping again hides it.
+  requestFocus() and InputMethodManager.showSoftInput(view, 0). It is hidden with the key row's last key, the
+  phone's own way of closing the keyboard, or by opening the session menu.
 - onCreateInputConnection: set outAttrs.inputType = TYPE_CLASS_TEXT or TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
   TYPE_TEXT_FLAG_NO_SUGGESTIONS (so keyboards send every letter at once instead of whole words), imeOptions =
   IME_FLAG_NO_EXTRACT_UI or IME_FLAG_NO_FULLSCREEN or IME_ACTION_NONE. Return a BaseInputConnection(view, false)
@@ -365,8 +364,10 @@ On-screen keyboard (toolbar "Keyboard"):
   - deleteSurroundingText(before, after): send Backspace (VK 0x08) down+up "before" times and Delete (0x2E)
     down+up "after" times.
   - sendKeyEvent(event): translate with the key table below and send kind 6.
-- While the keyboard is open, show a horizontally scrollable row of special keys above it:
-  Esc, Tab, Ctrl, Alt, Shift, Win, ←, ↑, ↓, →, Home, End, PgUp, PgDn, Del, F1 to F12.
+- While the keyboard is open, show ONE row of special keys directly above it, 40 dp high, over the full width.
+  It never scrolls; all keys have the same width:
+  Esc, Tab, Ctrl, Alt, Shift, Win, ←, ↑, ↓, →, Del, Fn, and a "hide keyboard" icon as the last key.
+  Fn swaps the row for: F1 to F12, Home, End, PgUp, PgDn, and a back arrow that returns to the first row.
   Ctrl, Alt, Shift and Win are sticky: tap once to hold it (highlight it), and it is released (key up sent)
   after the next key or character. While Ctrl, Alt or Win is held, typed letters a–z and digits 0–9 must be
   sent as kind 6 key presses (VK 0x41–0x5A and 0x30–0x39) instead of kind 7 text, so Ctrl+C etc. work.
@@ -392,7 +393,104 @@ Bluetooth or USB mouse:
   ACTION_BUTTON_PRESS / ACTION_BUTTON_RELEASE with actionButton BUTTON_PRIMARY / BUTTON_SECONDARY /
   BUTTON_TERTIARY → kind 4 with button 1 / 2 / 3; ACTION_SCROLL: AXIS_VSCROLL * 120 → vertical,
   AXIS_HSCROLL * 120 → horizontal (kind 5).
-- Release pointer capture when the stream screen is paused or the toolbar opens.
+- Release pointer capture when the stream screen is paused or the session menu opens.
+
+==================================================
+KEEP THE TYPING SPOT VISIBLE ABOVE THE KEYBOARD
+==================================================
+
+While the phone keyboard is open it covers the lower half of the picture, so the text box being typed into on
+the PC would be hidden. Fix: slide the picture up so that spot sits above the keyboard and the key row.
+
+Window setup:
+- The stream Activity draws edge to edge: WindowCompat.setDecorFitsSystemWindows(window, false), and
+  android:windowSoftInputMode="adjustResize" in the manifest. Hide the bars with WindowInsetsControllerCompat
+  only. Do NOT use FLAG_FULLSCREEN or the old SYSTEM_UI_FLAG_* values: with them the keyboard height is not
+  reported.
+- Keyboard height in px: WindowInsets.ime.getBottom(LocalDensity.current) in Compose. The keyboard is open when
+  it is above 0. Do NOT put imePadding(), safeDrawingPadding() or similar on the video, and never resize the
+  SurfaceView for the keyboard: the picture keeps its size and only moves.
+- The keyboard must never go full screen in landscape (its own white text box over everything). The two
+  imeOptions flags IME_FLAG_NO_FULLSCREEN and IME_FLAG_NO_EXTRACT_UI under INPUT prevent that; both are required.
+
+Messages:
+- When the keyboard opens, send kind 17 with 1; when it closes, send kind 17 with 0. While it is open, also send
+  kind 17 with 1 again after every type 7 message (a new stream or another monitor).
+- While it is open the PC sends type 14 with the top and bottom of the text cursor (or of the mouse pointer when
+  that moved last), each 0..65535 from the top to the bottom of the PC picture. Keep the latest one.
+- If no type 14 came within 500 ms after kind 17 (older PC app), use this instead until one arrives: in Direct
+  touch the height of the last tap on the picture, in Trackpad mode 65535 for both (the bottom of the picture).
+
+Moving the picture:
+- visibleBottom = screen height - keyboard height - key row height.
+- Compute the shift with exactly this function, again whenever type 14 arrives or the keyboard height changes:
+
+/** How far to move the picture (0 or negative = up), in px. */
+fun pictureShift(
+    videoTop: Float, videoHeight: Float, visibleBottom: Float,
+    spotTop: Int, spotBottom: Int, current: Float, margin: Float,
+): Float {
+    val lowest = visibleBottom - (videoTop + videoHeight)
+    if (lowest >= 0f) return 0f // the whole picture fits above the keyboard
+    val top = videoTop + spotTop / 65535f * videoHeight
+    val bottom = videoTop + spotBottom / 65535f * videoHeight
+    val seen = top + current >= margin && bottom + current <= visibleBottom - margin
+    val wanted = if (seen) current else visibleBottom / 2f - (top + bottom) / 2f
+    return wanted.coerceIn(lowest, 0f)
+}
+
+  margin = 24 dp in px. Because it keeps the current shift while the spot is still seen, the picture doesn't
+  jump on every letter.
+- Unit test (videoTop 0, videoHeight 1080, visibleBottom 400, margin 60):
+  spot 60680..61894, current 0 → -680 (a chat box at the bottom ends up right above the keys);
+  spot 30000..31000, current 0 → about -302.6; spot 1000..2000, current 0 → 0;
+  spot 60680..61894, current -680 → -680; and with visibleBottom 1080, current -680 → 0.
+- Apply it as translationY on the SurfaceView only, animated over 120 ms. The session button, stats and all
+  overlays stay where they are.
+- When the keyboard closes, animate the shift back to 0.
+- Direct touch must use the moved picture: videoTop in the INPUT formulas = the normal videoTop + the shift on
+  screen right now. In Direct touch, never move the picture while a finger is down; apply the new shift when the
+  finger lifts. In Trackpad mode move it right away, so the picture follows the pointer.
+
+==================================================
+SESSION MENU (the floating button on the stream screen)
+==================================================
+
+There is NO toolbar and nothing that scrolls. All controls sit behind one small floating button that opens a
+round menu of 5 tiles, like AnyDesk's session menu.
+
+Floating button:
+- 44 dp circle with the app's logo, semi-transparent dark background. It sits on the left or right screen edge
+  (14 dp in, inside the display cutout, so the menu tiles fit fully on screen). Default: right edge, vertical middle. Dragging moves it; on release it
+  snaps to the nearer of the two edges. Save the side and height.
+- 3 seconds after the last use it fades to 35% opacity; touching it brings it back to 100%.
+- It is drawn above everything else, and a touch on it is never sent to the PC.
+- While the on-screen gamepad is visible, the button moves to the top-center just below Back/Guide/Start
+  (center 84 dp from the top) and can't be dragged, so it never covers a gamepad control.
+
+Tap on it opens the menu (150 ms scale and fade). If the phone keyboard is open, close the keyboard first.
+- 5 round tiles, 64 dp each, icon with a one-word label under it inside the circle, placed on a half circle
+  with radius 108 dp around the button, 45 degrees apart, opening towards the middle of the screen: to the
+  left from the right edge, to the right from the left edge, downwards from the top-center.
+  While the menu is open, slide the button up or down if needed so that all 5 tiles are fully on screen
+  (button center at least 148 dp from the top and bottom edges, except in the top-center position), and slide
+  it back when the menu closes.
+- From the top (from the left when it opens downwards):
+  1. Keyboard: opens the phone keyboard and closes the menu.
+  2. Input: opens a panel with "Trackpad", "Direct touch" (a check mark on the current one) and "Gamepad"
+     (switch).
+  3. Actions: opens a panel with "Games", "Send file" and "Send clipboard to PC".
+  4. View: opens a panel with "Monitor 1 of 2" (only when the PC reports more than one; tap = next),
+     "Sound" (switch), "Stats" (switch) and "Connection: Home Wi-Fi" (the current mode; tap to pick another,
+     see CONNECTION step 0).
+  5. Disconnect (red): the same confirmation dialog as the phone's Back button.
+- A panel is a dark rounded card, 240 dp wide, that replaces the tiles next to the button. At most 4 rows, each
+  48 dp high with an icon and a label, plus a small back arrow and the panel's name on top. Everything fits
+  without scrolling.
+- Games, Send file, Send clipboard, Monitor, Connection and the two touch modes close the menu after the tap.
+  The Gamepad, Sound and Stats switches leave it open, except that turning Gamepad on closes it.
+- Tapping anywhere outside closes the menu; that tap is not sent to the PC. The phone's Back button also
+  closes an open panel or menu first.
 
 ==================================================
 SOUND
@@ -422,7 +520,7 @@ of audio. (Message type 3, raw PCM, comes only from older PC versions: ignore it
   INFO_OUTPUT_FORMAT_CHANGED and INFO_TRY_AGAIN_LATER.
 - Keep latency low: if more than 6 packets (60 ms) are waiting in the queue, drop the oldest until 2 remain,
   and count the drops. Call play() after the first decoded PCM is written.
-- The toolbar's Sound button mutes by pausing the AudioTrack and dropping incoming packets (the PC keeps sending).
+- The session menu's Sound switch mutes by pausing the AudioTrack and dropping incoming packets (the PC keeps sending).
 - Stop and release the decoder and the AudioTrack when the stream screen closes or the connection drops.
 
 ==================================================
@@ -435,7 +533,7 @@ When "Share clipboard" is on:
 - Phone → PC: when the stream screen gains window focus, and in a ClipboardManager.OnPrimaryClipChangedListener
   registered while the stream screen is visible, read the primary clip's text (coerceToText). If it is not
   empty and differs from lastClipboard, send kind 8 and set lastClipboard.
-- The toolbar's "Send clipboard to PC" button sends the current phone clipboard text as kind 8 right away.
+- The session menu's "Send clipboard to PC" row sends the current phone clipboard text as kind 8 right away.
 - Text over 60000 UTF-8 bytes is not sent (show a short Toast "Clipboard text is too long to send").
 
 ==================================================
@@ -508,10 +606,10 @@ LEFT_THUMB (L3) 0x0040, RIGHT_THUMB (R3) 0x0080, LEFT_SHOULDER (LB) 0x0100, RIGH
 GUIDE 0x0400, A 0x1000, B 0x2000, X 0x4000, Y 0x8000.
 Triggers 0..255. Sticks -32768..32767 with X positive = right and Y positive = UP (so invert Android's Y).
 
-- If the last type 7 said gamepad=missing, the Gamepad button shows a dialog instead: "To use the phone as
+- If the last type 7 said gamepad=missing, the Gamepad switch shows a dialog instead: "To use the phone as
   a controller, open Remote Play on the PC and click 'Download the controller driver' (one-time install,
   then reconnect)." If gamepad=off: "The gamepad is turned off in the PC app's settings."
-- On-screen gamepad (toolbar "Gamepad" toggles it; also shown at stream start if the setting is on):
+- On-screen gamepad (session menu, Input, "Gamepad" toggles it; also shown at stream start if the setting is on):
   a Compose overlay on top of RemoteInputView, drawn with the opacity setting, in landscape:
   - Left stick bottom-left (circle 140 dp, knob 60 dp): the knob follows the finger inside the circle;
     leftX/leftY = offset / radius * 32767 (clamped, Y inverted). Releasing snaps back to 0,0. Double-tap the
@@ -550,7 +648,7 @@ Triggers 0..255. Sticks -32768..32767 with X positive = right and Y positive = U
 GAMES
 ==================================================
 
-- Toolbar "Games" sends kind 10 and opens a full-screen Compose overlay over the stream with a dark
+- "Games" in the session menu sends kind 10 and opens a full-screen Compose overlay over the stream with a dark
   translucent background, a title "Games on <hostName>", a close (×) button and a search field.
   Show "Loading…" until type 8 arrives (show "Couldn't load the games" after 10 s without it).
 - Show the games as a grid of cards (adaptive columns, minimum 120 dp wide, 2:3 portrait cards). Each card:
@@ -568,7 +666,7 @@ FILES
 ==================================================
 
 Phone → PC:
-- Toolbar "Send file" opens the system picker with ActivityResultContracts.OpenMultipleDocuments("*/*").
+- "Send file" in the session menu opens the system picker with ActivityResultContracts.OpenMultipleDocuments("*/*").
 - Send the chosen files one after another on a dedicated "file sender" thread. For each file: read its name
   and size with OpenableColumns (DISPLAY_NAME, SIZE; if size is unknown, skip the file with a Toast
   "Can't send <name>: unknown size"), pick the next fileId (start at 1, +1 per file), queue kind 12, then read
@@ -595,7 +693,7 @@ PC → phone:
 MONITORS
 ==================================================
 
-- From type 7 keep display and displays. When displays > 1, the toolbar shows "Monitor <display+1> of
+- From type 7 keep display and displays. When displays > 1, the session menu's View panel shows "Monitor <display+1> of
   <displays>"; tapping it sends kind 15 with (display + 1) % displays. The PC restarts the stream on that
   monitor (a short pause, then a new type 7 and a keyframe). Direct-touch positions automatically map to the
   monitor being shown; nothing else to change on the phone.

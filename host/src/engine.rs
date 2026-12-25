@@ -32,6 +32,7 @@ use crate::library;
 use crate::pairing::{self, PairingWindow};
 use crate::protocol::{self, InMsg};
 use crate::tls::{self, TlsChannel};
+use crate::typing::{self, TypingWatch};
 use crate::{firewall, Log};
 
 /// How long to wait for ffmpeg's first frame before trying the next capture path.
@@ -755,6 +756,8 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     // Dropped when this function returns, which removes half-received files.
     let mut inbox = Inbox::new(crate::files::inbox_dir());
     let mut outbox = Outbox::new();
+    // Runs only while the phone's keyboard is open.
+    let mut typing: Option<(TypingWatch, typing::Tracker)> = None;
 
     let mut inbuf = Vec::new();
     let mut stats = Stats::new();
@@ -848,6 +851,16 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         if let Some(c) = &clip {
             while let Ok(text) = c.to_phone.try_recv() {
                 let msg = protocol::encode_message(protocol::TYPE_CLIPBOARD, now_us(epoch), text.as_bytes());
+                if let Err(e) = ch.send(&msg) {
+                    return Err(send_failed(e));
+                }
+            }
+        }
+        if let Some((watch, tracker)) = &mut typing {
+            let monitor = monitors.get(live.display as usize).copied().unwrap_or_else(displays::virtual_screen);
+            let spot = watch.samples.try_iter().filter_map(|s| tracker.update(s, monitor)).last();
+            if let Some((top, bottom)) = spot {
+                let msg = protocol::encode_message(protocol::TYPE_TYPING_SPOT, now_us(epoch), &protocol::typing_spot(top, bottom));
                 if let Err(e) = ch.send(&msg) {
                     return Err(send_failed(e));
                 }
@@ -949,6 +962,13 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                         injector.set_area(monitors.get(i as usize).copied(), displays::virtual_screen());
                         restart_with = Some("display");
                     }
+                }
+                // A repeated "open" starts over, so the phone gets the current spot again.
+                InMsg::Keyboard(open) => {
+                    typing = (open && !cfg.no_input).then(|| {
+                        let l = Arc::clone(&log);
+                        (TypingWatch::start(move |m| l(m)), typing::Tracker::default())
+                    });
                 }
                 InMsg::Unknown(_) => {}
                 input => {
