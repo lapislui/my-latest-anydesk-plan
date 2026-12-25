@@ -22,10 +22,14 @@ use super::win::{wide, Handle};
 
 /// Where the PC app finds the service.
 pub const APP_PIPE: &str = r"\\.\pipe\RemotePlayService";
-/// SYSTEM and administrators, and people signed in at this PC (not over the network).
-pub const APP_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// SYSTEM and administrators, and people signed in at this PC (not over the network). Those get
+/// `CLIENT_ACCESS` rather than GRGW, which would also let their programs serve this pipe.
+pub const APP_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
 /// SYSTEM only.
 pub const WORKER_SDDL: &str = "D:P(A;;GA;;;SY)";
+
+/// Reading and writing, without FILE_APPEND_DATA: on a pipe that is the right to create instances.
+const CLIENT_ACCESS: u32 = (FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_APPEND_DATA;
 
 /// Bigger than any video frame or file piece; stops a broken peer from filling the memory.
 const MAX_FRAME: usize = 16 << 20;
@@ -78,7 +82,7 @@ impl Pipe {
         let handle = unsafe {
             Handle::new(CreateFileW(
                 path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                CLIENT_ACCESS,
                 0,
                 null(),
                 OPEN_EXISTING,
@@ -296,5 +300,16 @@ impl Listener {
             }
         }
         Pipe::new(handle, true).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_get_exactly_the_access_the_app_asks_for() {
+        assert!(APP_SDDL.contains(&format!("(A;;{CLIENT_ACCESS:#x};;;IU)")));
+        assert_eq!(CLIENT_ACCESS & FILE_APPEND_DATA, 0);
     }
 }

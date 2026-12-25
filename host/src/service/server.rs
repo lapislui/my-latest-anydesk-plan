@@ -343,7 +343,17 @@ impl Hub {
 // ---- Connections from the app ----
 
 fn listen(hub: &Arc<Hub>) -> std::io::Result<()> {
-    let mut listener = Listener::new(pipe::APP_PIPE, pipe::APP_SDDL, MAX_CLIENTS)?;
+    // The name can stay taken for a moment after a restart, until the last old client lets go.
+    let mut listener = loop {
+        match Listener::new(pipe::APP_PIPE, pipe::APP_SDDL, MAX_CLIENTS) {
+            Ok(l) => break l,
+            Err(e) if STOP.load(Ordering::Relaxed) => return Err(e),
+            Err(e) => {
+                hub.log(format!("the PC app can't connect to the service yet: {e}"));
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
     while !STOP.load(Ordering::Relaxed) {
         match listener.accept(Duration::from_millis(500)) {
             Ok(Some(pipe)) => {

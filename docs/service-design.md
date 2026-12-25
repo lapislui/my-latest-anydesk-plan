@@ -42,6 +42,9 @@ user's rights.
    unless an administrator allowed it.
 6. The app checks that the pipe belongs to a session 0 process; the service checks the caller's
    user and rights from its token.
+   Users can open the pipe but not serve it.
+7. The firewall rules the service writes open only its own program, and it never removes other
+   programs' rules: the port comes from the app without a Windows prompt.
 
 ## Known limits
 

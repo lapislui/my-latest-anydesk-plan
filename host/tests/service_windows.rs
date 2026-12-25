@@ -158,7 +158,17 @@ fn run() {
     let me = win::current_user().unwrap();
     let policy = win::sas_policy();
     let id = identity::token_id(&allowed);
-    assert_eq!(service(&["--install", "--quiet", "--owner", &me, "--from", dir.to_str().unwrap(), "--allow", &id]), 0);
+    let install = ["--install", "--quiet", "--owner", &me, "--from", dir.to_str().unwrap()];
+    // Nobody may be allowed without the user seeing the window that names them.
+    assert_eq!(service(&[&install[..], &["--allow", &id]].concat()), setup::EXIT_FAILED);
+    assert!(!setup::is_registered());
+    assert_eq!(service(&install), 0);
+    let start = Instant::now();
+    let allow = || client::ask(Request::SetFull { id: id.clone(), on: true });
+    while let Err(e) = allow() {
+        assert!(start.elapsed() < Duration::from_secs(20), "allowing the phone: {e}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
     assert_eq!(win::sas_policy().unwrap() & 1, 1);
 
     let mut own = 0u32;

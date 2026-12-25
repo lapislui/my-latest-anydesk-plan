@@ -207,9 +207,16 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
     let dir = install_dir().map_err(at("Program Files"))?;
     let data = data_dir().map_err(at("Program Files"))?;
     let known = PairedDevices::load(if data.join("paired.txt").exists() { &data } else { &args.from }).map_err(at("paired devices"))?;
-    let names: Vec<String> = known.list().iter().filter(|(id, _)| args.allow.contains(id)).map(|(_, n)| n.clone()).collect();
-    if !names.is_empty() && !quiet && !confirm(&names) {
-        return Ok(false);
+    // Only devices whose names were shown get allowed, and only from this one reading of the list:
+    // the user's programs could change the file while the window is open.
+    let (chosen, names): (Vec<String>, Vec<String>) = known.list().iter().filter(|(id, _)| args.allow.contains(id)).cloned().unzip();
+    if !chosen.is_empty() {
+        if quiet {
+            return Err("--allow can't be used with --quiet: the user has to see which devices it is about".into());
+        }
+        if !confirm(&names) {
+            return Ok(false);
+        }
     }
 
     stop_service().map_err(at("stopping the old service"))?;
@@ -233,7 +240,7 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
     }
     let _ = fs::remove_dir_all(dir.join("handover")); // from an earlier time it was turned off
     lock_down(&data, None).map_err(at("protecting the data folder"))?;
-    if let Err(e) = bring_over(args, &data) {
+    if let Err(e) = bring_over(args, &known, &chosen, &data) {
         return Err(format!("taking over the paired devices: {e}"));
     }
 
@@ -249,14 +256,14 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
 
 /// Copies the key, devices and accounts on the first install, so phones stay paired, and allows
 /// the chosen devices.
-fn bring_over(args: &Args, data: &Path) -> io::Result<()> {
+fn bring_over(args: &Args, known: &PairedDevices, chosen: &[String], data: &Path) -> io::Result<()> {
     let mut access = Access::load(data)?;
     if !data.join("host_key.der").exists() {
         let id = HostIdentity::load_or_create(&args.from)?;
         fs::write(data.join("host_cert.der"), &id.cert_der)?;
         fs::write(data.join("host_key.der"), &id.key_der)?;
         let mut devices = PairedDevices::load(data)?;
-        for (id, name) in PairedDevices::load(&args.from)?.list() {
+        for (id, name) in known.list() {
             devices.add_id(id, name)?;
             access.set_device(id, &args.owner, false);
         }
@@ -266,7 +273,7 @@ fn bring_over(args: &Args, data: &Path) -> io::Result<()> {
             access.set_account(&a.user, &args.owner);
         }
     }
-    for id in &args.allow {
+    for id in chosen {
         access.set_full(id, true);
     }
     access.save()
@@ -326,7 +333,9 @@ fn hand_over(owner: &str, data: &Path, to: &Path) -> io::Result<()> {
     let access = Access::load(data)?;
     let _ = fs::remove_dir_all(to);
     fs::create_dir(to)?;
-    lock_down(to, Some(owner))?;
+    // The user gets in only once everything is written: with access to the folder, one of their
+    // programs could swap it for a link and have these files written somewhere else.
+    lock_down(to, None)?;
     for file in ["host_cert.der", "host_key.der"] {
         fs::copy(data.join(file), to.join(file))?;
     }
@@ -340,7 +349,7 @@ fn hand_over(owner: &str, data: &Path, to: &Path) -> io::Result<()> {
     for a in Accounts::load(data)?.all().iter().filter(|a| access.account_owner(&a.user) == Some(owner)) {
         accounts.import(a.clone())?;
     }
-    Ok(())
+    lock_down(to, Some(owner))
 }
 
 // ---- Service manager ----
