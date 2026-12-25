@@ -105,17 +105,26 @@ fn a_pc_without_a_graphics_card_still_streams() {
 
 #[test]
 fn a_sleeping_monitor_wakes_up() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, WM_SYSCOMMAND};
     if ffmpeg().is_none() {
         return;
     }
+    // Several rounds: turning a monitor off and on is all about timing.
+    for _ in 0..5 {
+        off_and_on();
+    }
+}
+
+fn off_and_on() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, WM_SYSCOMMAND};
     let before = wake::screen();
-    // From another thread: some window may never answer.
-    std::thread::spawn(|| unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2, SMTO_ABORTIFHUNG, 1000, std::ptr::null_mut()) });
+    // From another thread, to watch the monitor meanwhile. Every window gets the message, and each
+    // turns the monitor off once more.
+    let turning_off = std::thread::spawn(|| unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2, SMTO_ABORTIFHUNG, 1000, std::ptr::null_mut()) });
     let start = Instant::now();
     while wake::screen() != Screen::Off && start.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
     }
+    turning_off.join().unwrap();
     if wake::screen() != Screen::Off {
         note(&format!("wake test skipped: this machine doesn't turn its monitor off (state {before:?})"));
         return;
@@ -127,6 +136,6 @@ fn a_sleeping_monitor_wakes_up() {
     let start = Instant::now();
     wake::wake_screen(&log);
     drop(log);
-    note(&format!("monitor {:?} after {} ms: {:?}", wake::screen(), start.elapsed().as_millis(), rx.iter().collect::<Vec<_>>()));
+    println!("monitor {:?} after {} ms: {:?}", wake::screen(), start.elapsed().as_millis(), rx.iter().collect::<Vec<_>>());
     assert_eq!(wake::screen(), Screen::On);
 }
