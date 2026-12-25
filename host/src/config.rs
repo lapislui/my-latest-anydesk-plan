@@ -13,8 +13,8 @@ pub enum CapturePath {
     /// Frames are copied to system memory and converted to NV12 before NVENC.
     /// Costs a few milliseconds but works across GPUs.
     Copy,
-    /// Like `Copy`, but encoded on the processor (H.264 only). For the lock screen when the
-    /// graphics card's encoder isn't available there.
+    /// Classic screen copying, encoded on the processor (H.264 only). Slow, but needs nothing from
+    /// the graphics card. For the lock screen when the other paths don't work there.
     Software,
 }
 

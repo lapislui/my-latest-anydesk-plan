@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::config::{CapturePath, Codec, Config};
+use crate::displays::{self, Rect};
 use crate::flv::{EncodedFrame, FlvReader};
 use crate::Log;
 
@@ -110,15 +111,13 @@ impl Drop for Encoder {
 pub fn ffmpeg_args(cfg: &Config, path: CapturePath) -> Vec<String> {
     let capture = format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1", cfg.display, cfg.fps);
     let filter = match path {
+        CapturePath::Software => return software_args(cfg, displays::list().get(cfg.display as usize).copied()),
         // GPU textures go straight to NVENC.
         CapturePath::Direct | CapturePath::Auto => capture,
         // Copy to system memory, convert to NV12, then upload to NVENC. Works when the
         // screen is on a different GPU than the encoder (hybrid-graphics laptops).
-        CapturePath::Copy | CapturePath::Software => format!("{capture},hwdownload,format=bgra,format=nv12"),
+        CapturePath::Copy => format!("{capture},hwdownload,format=bgra,format=nv12"),
     };
-    if path == CapturePath::Software {
-        return software_args(cfg, &filter);
-    }
     let bitrate = format!("{}M", cfg.bitrate_mbps);
     // VBV of about one frame keeps every frame small, which is what keeps latency low.
     let vbv_kbits = (cfg.bitrate_mbps * 1000 / cfg.fps).max(1);
@@ -147,24 +146,28 @@ pub fn ffmpeg_args(cfg: &Config, path: CapturePath) -> Vec<String> {
     .collect()
 }
 
-/// H.264 on the processor, for the lock screen when NVENC doesn't work there.
-fn software_args(cfg: &Config, filter: &str) -> Vec<String> {
+/// GDI capture of one monitor (None = everything) and H.264 on the processor.
+fn software_args(cfg: &Config, monitor: Option<Rect>) -> Vec<String> {
     let bitrate = format!("{}M", cfg.bitrate_mbps);
     let vbv = format!("{}k", (cfg.bitrate_mbps * 1000 / cfg.fps).max(1));
     let gop = (cfg.fps * 2).to_string();
-    [
-        "-hide_banner", "-loglevel", "warning",
-        "-fflags", "nobuffer", "-flags", "low_delay",
-        "-filter_complex", filter,
+    let fps = cfg.fps.to_string();
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-f", "gdigrab", "-framerate", &fps].map(String::from).into();
+    if let Some(m) = monitor {
+        args.extend(["-offset_x".into(), m.x.to_string(), "-offset_y".into(), m.y.to_string()]);
+        args.extend(["-video_size".into(), format!("{}x{}", m.w, m.h)]);
+    }
+    let rest = [
+        "-i", "desktop",
+        "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", // H.264 needs even sizes
         "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
         "-b:v", &bitrate, "-maxrate", &bitrate, "-bufsize", &vbv,
-        "-g", &gop, "-pix_fmt", "yuv420p",
+        "-g", &gop,
         "-flush_packets", "1",
         "-f", "flv", "pipe:1",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+    ];
+    args.extend(rest.map(String::from));
+    args
 }
 
 #[cfg(test)]
@@ -199,7 +202,8 @@ mod tests {
     #[test]
     fn software_path_needs_no_graphics_card() {
         let cfg = Config { codec: Codec::Hevc, ..Config::default() };
-        let args = ffmpeg_args(&cfg, CapturePath::Software);
+        let args = software_args(&cfg, Some(Rect { x: -1920, y: 0, w: 1920, h: 1080 }));
+        assert!(args.join(" ").contains("-offset_x -1920 -offset_y 0 -video_size 1920x1080 -i desktop"));
         assert!(args.contains(&"libx264".to_string()));
         assert!(!args.iter().any(|a| a.contains("nvenc")));
     }

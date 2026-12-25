@@ -21,7 +21,9 @@ use crate::{displays, protocol, Log};
 /// How often to look which desktop has the screen.
 const DESKTOP_CHECK: Duration = Duration::from_millis(15);
 const STALL: Duration = Duration::from_secs(3);
+/// Pause after capture failed to start, doubled every time up to the limit.
 const RETRY: Duration = Duration::from_millis(500);
+const RETRY_LIMIT: Duration = Duration::from_secs(8);
 
 /// `normal`: this worker is for the desktop apps run on, not for the protected ones.
 pub fn run(pipe_name: &str, normal: bool) -> Result<(), String> {
@@ -117,6 +119,7 @@ impl Video {
         let mut encoder: Option<Encoder> = None;
         let mut last_frame = Instant::now();
         let mut retry_at = Instant::now();
+        let mut pause = RETRY;
         loop {
             match self.orders.try_recv() {
                 Ok((on, config)) => {
@@ -133,6 +136,7 @@ impl Video {
             }
             if !self.on || !self.ours.load(Ordering::Relaxed) {
                 encoder = None;
+                pause = RETRY;
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
@@ -150,11 +154,13 @@ impl Video {
                             return;
                         }
                         last_frame = Instant::now();
+                        pause = RETRY;
                         encoder = Some(e);
                     }
                     Err(e) => {
                         (self.log)(format!("protected desktop: {e}"));
-                        retry_at = Instant::now() + RETRY;
+                        retry_at = Instant::now() + pause;
+                        pause = (pause * 2).min(RETRY_LIMIT);
                     }
                 }
                 continue;
