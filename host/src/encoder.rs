@@ -199,7 +199,7 @@ pub fn ffmpeg_args(cfg: &Config, way: Way) -> Vec<String> {
     let fps = if way.is_hardware() { cfg.fps } else { cfg.fps.min(PROCESSOR_FPS) };
     let mut args = strings(&["-hide_banner", "-loglevel", "warning"]);
     if way.path == CapturePath::Software {
-        args.extend(gdi_input(fps, displays::list().get(cfg.display as usize).copied()));
+        args.extend(gdi_input(fps, displays::list().get(cfg.display as usize).copied().unwrap_or_else(displays::primary)));
     } else {
         let filter = duplication_filter(cfg.display, fps, way);
         args.extend(strings(&["-fflags", "nobuffer", "-flags", "low_delay", "-filter_complex", &filter]));
@@ -228,13 +228,12 @@ fn duplication_filter(display: u32, fps: u32, way: Way) -> String {
     }
 }
 
-/// GDI capture of one monitor (None = everything).
-fn gdi_input(fps: u32, monitor: Option<Rect>) -> Vec<String> {
+/// GDI capture of one monitor. If they can't be listed that is the primary one, where direct
+/// touch then goes too.
+fn gdi_input(fps: u32, m: Rect) -> Vec<String> {
     let mut args = strings(&["-f", "gdigrab", "-framerate", &fps.to_string()]);
-    if let Some(m) = monitor {
-        args.extend(strings(&["-offset_x", &m.x.to_string(), "-offset_y", &m.y.to_string()]));
-        args.extend(strings(&["-video_size", &format!("{}x{}", m.w, m.h)]));
-    }
+    args.extend(strings(&["-offset_x", &m.x.to_string(), "-offset_y", &m.y.to_string()]));
+    args.extend(strings(&["-video_size", &format!("{}x{}", m.w, m.h)]));
     args.extend(strings(&["-i", "desktop", "-vf", PROCESSOR_SCALE]));
     args
 }
@@ -317,7 +316,7 @@ mod tests {
         let args = ffmpeg_args(&cfg, way(CapturePath::Copy, Chip::Processor, Codec::H264));
         assert!(after(&args, "-filter_complex").contains("framerate=30"));
         assert_eq!((after(&args, "-c:v"), after(&args, "-g")), ("libx264", "60"));
-        let gdi = gdi_input(30, Some(Rect { x: -1920, y: 0, w: 1920, h: 1080 })).join(" ");
+        let gdi = gdi_input(30, Rect { x: -1920, y: 0, w: 1920, h: 1080 }).join(" ");
         assert!(gdi.contains("-offset_x -1920 -offset_y 0 -video_size 1920x1080 -i desktop"));
     }
 

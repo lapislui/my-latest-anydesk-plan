@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::Device;
 
+pub const ACCESS_FILE: &str = "access.json";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     /// Windows user (SID) who paired it.
@@ -35,7 +37,7 @@ pub struct Access {
 
 impl Access {
     pub fn load(dir: &Path) -> io::Result<Access> {
-        let path = dir.join("access.json");
+        let path = dir.join(ACCESS_FILE);
         let data = match fs::read_to_string(&path) {
             Ok(t) => serde_json::from_str(&t).map_err(|e| io::Error::other(format!("access.json: {e}")))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Data::default(),
@@ -46,7 +48,10 @@ impl Access {
 
     pub fn save(&self) -> io::Result<()> {
         let text = serde_json::to_string_pretty(&self.data).map_err(io::Error::other)?;
-        fs::write(&self.path, text)
+        // In one step: half a file would keep the service from starting.
+        let new = self.path.with_extension("new");
+        fs::write(&new, text)?;
+        fs::rename(new, &self.path)
     }
 
     pub fn device(&self, id: &str) -> Option<&Entry> {

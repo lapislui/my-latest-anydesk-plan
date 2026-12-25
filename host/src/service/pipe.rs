@@ -5,6 +5,7 @@
 
 use std::io;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -67,11 +68,12 @@ pub struct Pipe {
     /// Also makes each frame go out in one piece.
     write_event: Mutex<Handle>,
     server: bool,
+    closed: AtomicBool,
 }
 
 impl Pipe {
     fn new(handle: Handle, server: bool) -> io::Result<Pipe> {
-        Ok(Pipe { handle, read_event: event()?, write_event: Mutex::new(event()?), server })
+        Ok(Pipe { handle, read_event: event()?, write_event: Mutex::new(event()?), server, closed: AtomicBool::new(false) })
     }
 
     /// Connects to a pipe served by the service. Refuses a pipe that some other program set up
@@ -136,6 +138,11 @@ impl Pipe {
             let rest = &mut buf[done..];
             // SAFETY: `rest` and `ov` stay alive until `finish` returns.
             let started = unsafe { ReadFile(self.raw(), rest.as_mut_ptr(), rest.len() as u32, null_mut(), &mut ov) };
+            // Looked at after starting: either this sees `close`, or its CancelIoEx sees the read.
+            if self.closed.load(Ordering::SeqCst) {
+                // SAFETY: `ov` belongs to the read just started; `finish` waits for it.
+                unsafe { CancelIoEx(self.raw(), &ov) };
+            }
             match self.finish(started, &mut ov, timeout)? {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 n => done += n,
@@ -202,6 +209,7 @@ impl Pipe {
 
     /// Ends the connection; a blocked `read` on either side returns.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         // SAFETY: plain calls on our handle.
         unsafe {
             if self.server {

@@ -77,10 +77,10 @@ pub fn run(pipe_name: &str, normal: bool) -> Result<(), String> {
         }
         match frames.recv_timeout(DESKTOP_CHECK) {
             Ok(Frame::Data(d)) => {
-                // Checked again right here, so nothing typed can land on the wrong desktop.
-                if ours.load(Ordering::Relaxed) {
-                    if let Some((_, raw)) = split_data(d).filter(|(_, raw)| raw.len() >= 3) {
-                        follower.follow();
+                if let Some((_, raw)) = split_data(d).filter(|(_, raw)| raw.len() >= 3) {
+                    // Checked on the very desktop this input goes to, so nothing typed can land
+                    // on the other kind.
+                    if follower.follow_if(|name| (name == desktop::NORMAL) == normal) {
                         injector.handle(&protocol::parse_raw(&raw));
                     }
                 }

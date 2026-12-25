@@ -3,7 +3,7 @@
 //! screen or an admin prompt comes and goes. The phone sees one unbroken session.
 
 use std::io;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::desktop;
@@ -132,17 +132,16 @@ impl<'a, E: Ends> Relay<'a, E> {
             }
 
             // Everything waiting, but not forever: input must not starve behind video.
-            let mut next = up.recv_timeout(TICK);
-            for _ in 0..16 {
+            for next in waiting(up) {
                 match next {
-                    Ok(Up::Message(from, mut message)) => {
+                    Up::Message(from, mut message) => {
                         if self.passes(from, &message) {
                             // The app and the workers count time from different starts.
                             message[5..13].copy_from_slice(&(epoch.elapsed().as_micros() as u64).to_be_bytes());
                             ch.send(&message).map_err(send_failed)?;
                         }
                     }
-                    Ok(Up::AppEnded(error)) => {
+                    Up::AppEnded(error) => {
                         if self.app_running {
                             self.app_running = false;
                             if let Some(e) = error {
@@ -153,12 +152,7 @@ impl<'a, E: Ends> Relay<'a, E> {
                             }
                         }
                     }
-                    Err(_) => break,
                 }
-                next = up.try_recv().map_err(|e| match e {
-                    TryRecvError::Empty => RecvTimeoutError::Timeout,
-                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
-                });
             }
 
             match ch.poll_read(&mut inbuf) {
@@ -336,6 +330,11 @@ impl<'a, E: Ends> Relay<'a, E> {
     }
 }
 
+/// What the app and the workers sent, at most a batch of it. Waits a moment for the first.
+fn waiting(up: &Receiver<Up>) -> impl Iterator<Item = Up> + '_ {
+    up.recv_timeout(TICK).into_iter().chain(up.try_iter()).take(16)
+}
+
 fn track<T: PartialEq>(held: &mut Vec<T>, what: T, pressed: bool) {
     held.retain(|h| *h != what);
     if pressed {
@@ -426,6 +425,24 @@ mod tests {
             ["Secure video false", "Secure release", "app MouseButton { button: 1, pressed: false }", "app Video(true)"]
         );
         assert!(!r.passes(Side::Secure, &video));
+    }
+
+    #[test]
+    fn no_message_gets_lost_between_batches() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..40 {
+            tx.send(Up::Message(Side::App, vec![i])).unwrap();
+        }
+        let mut got = Vec::new();
+        for size in [16, 16, 8, 0] {
+            let batch: Vec<Up> = waiting(&rx).collect();
+            assert_eq!(batch.len(), size);
+            got.extend(batch.into_iter().map(|u| match u {
+                Up::Message(_, m) => m[0],
+                u => panic!("{u:?}"),
+            }));
+        }
+        assert_eq!(got, (0..40).collect::<Vec<u8>>());
     }
 
     #[test]

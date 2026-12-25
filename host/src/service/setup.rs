@@ -16,7 +16,7 @@ use windows_sys::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO};
 
-use super::access::Access;
+use super::access::{Access, ACCESS_FILE};
 use super::client::{ask, run_elevated};
 use super::win::{self, wide};
 use super::{DeviceInfo, Reply, Request, EXE_NAME, SERVICE_NAME};
@@ -99,6 +99,10 @@ pub fn turn_on(ids: &[String]) -> Result<bool, String> {
     let exe = bundled_exe().map_err(|e| e.to_string())?;
     let owner = win::current_user().map_err(|e| e.to_string())?;
     let from = identity::data_dir();
+    // Turning it off last time may have failed to bring everything back.
+    if !is_registered() && !from.join("host_key.der").exists() {
+        take_back().map_err(|e| format!("The paired devices from last time could not be read: {e}"))?;
+    }
     let mut args = format!("--install --owner {owner} --from \"{}\"", from.display());
     if !ids.is_empty() {
         args.push_str(&format!(" --allow {}", ids.join(",")));
@@ -107,9 +111,45 @@ pub fn turn_on(ids: &[String]) -> Result<bool, String> {
     if done {
         // From now on the key opens more than this user's desktop, so no copy may stay where the
         // user's other programs can read it: with it they could pose as this PC to the phone.
-        let _ = fs::remove_file(from.join("host_key.der"));
+        let key = from.join("host_key.der");
+        remove_stubborn(&key).map_err(|e| {
+            format!("Lock screen control is on, but an old copy of this PC's key is still there. Delete {} yourself: {e}", key.display())
+        })?;
     }
     Ok(done)
+}
+
+/// Another program, such as a virus scanner, can have the file open for a moment.
+fn remove_stubborn(path: &Path) -> io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                if Instant::now() > until {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// Copies what `uninstall` left for this user to the app's folder. Nothing is removed before
+/// everything has arrived.
+fn take_back() -> io::Result<()> {
+    let (back, dir) = (handover_dir()?, identity::data_dir());
+    if !back.join("host_key.der").exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+    for file in HANDOVER {
+        fs::copy(back.join(file), dir.join(file))?;
+    }
+    for file in HANDOVER {
+        let _ = fs::remove_file(back.join(file));
+    }
+    Ok(())
 }
 
 /// Removes the service and takes the key and this user's devices and accounts back to the app.
@@ -119,16 +159,7 @@ pub fn turn_off() -> Result<bool, String> {
     if !elevated(&exe, &format!("--uninstall --owner {owner}"))? {
         return Ok(false);
     }
-    let take = || -> io::Result<()> {
-        let (back, dir) = (handover_dir()?, identity::data_dir());
-        fs::create_dir_all(&dir)?;
-        for file in HANDOVER {
-            fs::copy(back.join(file), dir.join(file))?;
-            let _ = fs::remove_file(back.join(file));
-        }
-        Ok(())
-    };
-    take().map_err(|e| format!("Lock screen control is off, but phones have to be paired again: {e}"))?;
+    take_back().map_err(|e| format!("Lock screen control is off, but phones have to be paired again: {e}"))?;
     Ok(true)
 }
 
@@ -206,7 +237,10 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
     let at = |what: &'static str| move |e: io::Error| format!("{what}: {e}");
     let dir = install_dir().map_err(at("Program Files"))?;
     let data = data_dir().map_err(at("Program Files"))?;
-    let known = PairedDevices::load(if data.join("paired.txt").exists() { &data } else { &args.from }).map_err(at("paired devices"))?;
+    // Only a registered service has a complete set of its own; anything else there is left from
+    // a setup that failed halfway. Unless it is the only copy.
+    let complete = data.join(ACCESS_FILE).exists() && (is_registered() || !args.from.join("host_key.der").exists());
+    let known = PairedDevices::load(if complete { &data } else { &args.from }).map_err(at("paired devices"))?;
     // Only devices whose names were shown get allowed, and only from this one reading of the list:
     // the user's programs could change the file while the window is open.
     let (chosen, names): (Vec<String>, Vec<String>) = known.list().iter().filter(|(id, _)| args.allow.contains(id)).cloned().unzip();
@@ -238,9 +272,9 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
     if !data.exists() {
         fs::create_dir(&data).map_err(at("creating the data folder"))?;
     }
-    let _ = fs::remove_dir_all(dir.join("handover")); // from an earlier time it was turned off
+    set_aside(&dir.join("handover")).map_err(at("keeping the devices of an earlier time"))?;
     lock_down(&data, None).map_err(at("protecting the data folder"))?;
-    if let Err(e) = bring_over(args, &known, &chosen, &data) {
+    if let Err(e) = bring_over(args, &known, &chosen, &data, complete) {
         return Err(format!("taking over the paired devices: {e}"));
     }
 
@@ -254,11 +288,29 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Copies the key, devices and accounts on the first install, so phones stay paired, and allows
-/// the chosen devices.
-fn bring_over(args: &Args, known: &PairedDevices, chosen: &[String], data: &Path) -> io::Result<()> {
+/// Keeps a handover that its user never took back: it can be the only copy of their devices.
+fn set_aside(handover: &Path) -> io::Result<()> {
+    if !handover.join("host_key.der").exists() {
+        let _ = fs::remove_dir_all(handover);
+        return Ok(());
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    fs::rename(handover, handover.with_file_name(format!("handover-{t}")))
+}
+
+/// Copies the key, devices and accounts unless the service already has a `complete` set, so
+/// phones stay paired, and allows the chosen devices.
+fn bring_over(args: &Args, known: &PairedDevices, chosen: &[String], data: &Path, complete: bool) -> io::Result<()> {
+    if !complete {
+        for file in HANDOVER.iter().chain(&[ACCESS_FILE]) {
+            match fs::remove_file(data.join(file)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
     let mut access = Access::load(data)?;
-    if !data.join("host_key.der").exists() {
+    if !complete {
         let id = HostIdentity::load_or_create(&args.from)?;
         fs::write(data.join("host_cert.der"), &id.cert_der)?;
         fs::write(data.join("host_key.der"), &id.key_der)?;
@@ -274,9 +326,11 @@ fn bring_over(args: &Args, known: &PairedDevices, chosen: &[String], data: &Path
         }
     }
     for id in chosen {
-        access.set_full(id, true);
+        if !access.set_full(id, true) {
+            return Err(io::Error::other("a chosen device has no owner on record; remove it and pair it again"));
+        }
     }
-    access.save()
+    access.save() // last: marks the set as complete
 }
 
 /// Only SYSTEM and administrators may look inside, and `user` (a SID) if given.

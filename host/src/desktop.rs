@@ -58,6 +58,12 @@ impl Follower {
 
     /// Moves the calling thread. Always call it from the same thread.
     pub fn follow(&mut self) -> bool {
+        self.follow_if(|_| true)
+    }
+
+    /// Like `follow`, but only to a desktop whose name `wanted` accepts. False means the thread
+    /// may be on another desktop than the one on the screen, so nothing may be typed.
+    pub fn follow_if(&mut self, wanted: impl Fn(&str) -> bool) -> bool {
         use windows_sys::Win32::Foundation::GENERIC_ALL;
         use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SetThreadDesktop};
         // SAFETY: handles are checked; the previous one is ours and unused after the switch.
@@ -66,7 +72,7 @@ impl Follower {
             if next.is_null() {
                 return false;
             }
-            if SetThreadDesktop(next) == 0 {
+            if !name_of(next).is_some_and(|n| wanted(&n)) || SetThreadDesktop(next) == 0 {
                 CloseDesktop(next);
                 return false;
             }

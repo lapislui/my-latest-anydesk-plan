@@ -58,6 +58,19 @@ pub fn list() -> Vec<Rect> {
     Vec::new()
 }
 
+/// The primary monitor. Windows always places it at 0,0.
+#[cfg(windows)]
+pub fn primary() -> Rect {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: plain Win32 calls with value arguments.
+    unsafe { Rect { x: 0, y: 0, w: GetSystemMetrics(SM_CXSCREEN), h: GetSystemMetrics(SM_CYSCREEN) } }
+}
+
+#[cfg(not(windows))]
+pub fn primary() -> Rect {
+    virtual_screen()
+}
+
 /// The whole Windows desktop across all monitors.
 #[cfg(windows)]
 pub fn virtual_screen() -> Rect {

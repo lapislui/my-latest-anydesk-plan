@@ -981,8 +981,9 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
         }
         if let Some(why) = restart_with.take() {
             drop(encoder.take());
-            if why == "video" && !desktop::covered() {
-                wake::wake_screen(&log); // it may have gone to sleep while nobody watched
+            // Video was off for a while: the monitors may have changed or gone to sleep.
+            if matches!(why, "video" | "desktop") && !desktop::covered() {
+                wake::wake_screen(&log);
                 monitors = displays::list();
                 if live.display as usize >= monitors.len().max(1) {
                     live.display = 0;
