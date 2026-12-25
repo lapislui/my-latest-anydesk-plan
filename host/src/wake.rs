@@ -40,8 +40,10 @@ pub fn wake_screen(log: &Log) {
             nudged = Some(Instant::now());
         }
         thread::sleep(Duration::from_millis(50));
+        if screen() != Screen::Off {
+            thread::sleep(SETTLE); // and look again: it can drop out right after coming on
+        }
     }
-    thread::sleep(SETTLE);
 }
 
 /// While it exists, the PC doesn't go to sleep by itself. Belongs to the thread that made it.
