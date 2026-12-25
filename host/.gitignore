@@ -1,3 +1,5 @@
 target/
 *.exe
-lock.h264
+*.h264
+*.jpg
+*.b64

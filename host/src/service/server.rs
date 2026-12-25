@@ -663,7 +663,10 @@ impl Worker {
                         }
                     }
                     f => match f.parse() {
-                        Ok(FromWorker::Desktop(d)) => *shown.lock().unwrap() = Some(d),
+                        Ok(FromWorker::Desktop(d)) => {
+                            log(format!("{side:?} worker: the screen shows desktop '{d}'"));
+                            *shown.lock().unwrap() = Some(d);
+                        }
                         Ok(FromWorker::Log(l)) => log(l),
                         Err(_) => break,
                     },

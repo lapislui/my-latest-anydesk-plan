@@ -102,6 +102,19 @@ fn service(args: &[&str]) -> i32 {
     Command::new(std::env::current_dir().unwrap().join("remote-play-service.exe")).args(args).status().unwrap().code().unwrap()
 }
 
+/// Puts a small copy of the picture in the job's log, as base64, to look at.
+fn show(name: &str, keyframe: &[u8]) {
+    let (h264, jpg) = (format!("{name}.h264"), format!("{name}.jpg"));
+    std::fs::write(&h264, keyframe).unwrap();
+    let ok = Command::new(std::env::current_dir().unwrap().join("ffmpeg.exe"))
+        .args(["-y", "-loglevel", "error", "-i", &h264, "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "8", &jpg])
+        .status()
+        .unwrap();
+    assert!(ok.success(), "the picture must decode");
+    let _ = Command::new("certutil.exe").args(["-f", "-encode", &jpg, &format!("{name}.b64")]).output().unwrap();
+    println!("PICTURE {name}\n{}", std::fs::read_to_string(format!("{name}.b64")).unwrap());
+}
+
 fn service_log() -> String {
     std::fs::read_to_string(setup::data_dir().unwrap().join("service.log")).unwrap_or_default()
 }
@@ -168,7 +181,9 @@ fn run() {
 
     // Lock the PC the way a user would.
     Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).status().unwrap();
-    phone.new_picture("after locking");
+    let picture = phone.new_picture("after locking");
+    show("locked", &picture);
+    assert!(service_log().contains("desktop 'Winlogon'"), "Windows must have switched to the protected desktop");
     phone.send(6, &[0, 0x20, 1]);
     phone.send(6, &[0, 0x20, 0]);
     phone.send(1, &[1; 8]);
