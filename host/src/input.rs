@@ -49,8 +49,20 @@ impl Injector {
     /// Applies one phone message. Messages that are not input are ignored.
     pub fn handle(&mut self, msg: &InMsg) {
         let actions = self.plan(msg);
-        if !actions.is_empty() {
-            send(&actions);
+        if !actions.is_empty() && !send(&actions) {
+            self.refused(&actions);
+        }
+    }
+
+    /// Windows took none of these, as happens while an admin prompt covers the desktop. What was
+    /// let go is still down there, so it stays on the list for `release_all`.
+    fn refused(&mut self, actions: &[Action]) {
+        for a in actions {
+            match *a {
+                Action::Key(k, false) if !self.keys_down.contains(&k) => self.keys_down.push(k),
+                Action::Button(b, false) if !self.buttons_down.contains(&b) => self.buttons_down.push(b),
+                _ => {}
+            }
         }
     }
 
@@ -166,7 +178,7 @@ fn is_extended(vk: u16) -> bool {
 }
 
 #[cfg(windows)]
-pub fn send(actions: &[Action]) {
+pub fn send(actions: &[Action]) -> bool {
     use std::mem::size_of;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -222,11 +234,13 @@ pub fn send(actions: &[Action]) {
         // UAC prompt) unless we run elevated too. Not fatal: the next message may work.
         eprintln!("[host] Windows accepted only {sent} of {} input events (an admin window may be in front)", inputs.len());
     }
+    sent > 0 || inputs.is_empty()
 }
 
 #[cfg(not(windows))]
-pub fn send(_actions: &[Action]) {
+pub fn send(_actions: &[Action]) -> bool {
     // Input injection only exists on Windows. Other builds are for development and tests.
+    true
 }
 
 #[cfg(test)]
@@ -254,6 +268,15 @@ mod tests {
         i.plan(&InMsg::MouseButton { button: 1, pressed: true });
         assert_eq!(i.release_all(), vec![Action::Key(0x10, false), Action::Button(1, false)]);
         assert!(i.release_all().is_empty());
+    }
+
+    #[test]
+    fn what_windows_refused_to_let_go_is_released_later() {
+        let mut i = Injector::new();
+        i.plan(&InMsg::MouseButton { button: 1, pressed: true });
+        let release = i.plan(&InMsg::MouseButton { button: 1, pressed: false });
+        i.refused(&release);
+        assert_eq!(i.release_all(), vec![Action::Button(1, false)]);
     }
 
     #[test]

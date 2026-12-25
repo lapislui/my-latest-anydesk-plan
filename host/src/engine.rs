@@ -28,7 +28,7 @@ use crate::files::{Inbox, OutPiece, Outbox};
 use crate::flv::EncodedFrame;
 use crate::gamepad::{self, Gamepads, PadStatus};
 use crate::identity::{self, HostIdentity, PairedDevices};
-use crate::input::Injector;
+use crate::input::{self, Injector};
 use crate::library;
 use crate::media::{MediaUpdate, MediaWatch};
 use crate::pairing::{self, PairingWindow};
@@ -164,6 +164,10 @@ impl Engine {
         #[cfg(windows)]
         if crate::service::setup::is_registered() {
             return Engine::spawn(Arc::new(sink), move |sink, cmds| crate::service::client::run(&cfg, sink, cmds));
+        }
+        #[cfg(windows)]
+        if let Err(e) = crate::service::setup::recover() {
+            sink(Event::Log(format!("the paired devices could not be taken back from the Remote Play service yet: {e}")));
         }
         Engine::start(cfg, sink)
     }
@@ -962,6 +966,8 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
 
         if covered.as_mut().is_some_and(|c| c.is_over(Instant::now(), desktop::covered)) {
             covered = None;
+            // Windows refused what the phone let go of meanwhile.
+            input::send(&injector.release_all());
             restart_with = Some("desktop");
         }
 

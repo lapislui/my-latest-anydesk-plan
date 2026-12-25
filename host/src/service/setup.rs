@@ -100,9 +100,7 @@ pub fn turn_on(ids: &[String]) -> Result<bool, String> {
     let owner = win::current_user().map_err(|e| e.to_string())?;
     let from = identity::data_dir();
     // Turning it off last time may have failed to bring everything back.
-    if !is_registered() && !from.join("host_key.der").exists() {
-        take_back().map_err(|e| format!("The paired devices from last time could not be read: {e}"))?;
-    }
+    recover().map_err(|e| format!("The paired devices from last time could not be read: {e}"))?;
     let mut args = format!("--install --owner {owner} --from \"{}\"", from.display());
     if !ids.is_empty() {
         args.push_str(&format!(" --allow {}", ids.join(",")));
@@ -135,6 +133,15 @@ fn remove_stubborn(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Takes the devices back if that failed when the service was turned off. Leaves an app alone
+/// that has a key of its own.
+pub fn recover() -> io::Result<()> {
+    if is_registered() || identity::data_dir().join("host_key.der").exists() {
+        return Ok(());
+    }
+    take_back()
+}
+
 /// Copies what `uninstall` left for this user to the app's folder. Nothing is removed before
 /// everything has arrived.
 fn take_back() -> io::Result<()> {
@@ -154,12 +161,14 @@ fn take_back() -> io::Result<()> {
 
 /// Removes the service and takes the key and this user's devices and accounts back to the app.
 pub fn turn_off() -> Result<bool, String> {
-    let exe = bundled_exe().map_err(|e| e.to_string())?;
+    // The copy in Program Files, which the user's other programs can't have changed.
+    let installed = install_dir().map_err(|e| e.to_string())?.join(EXE_NAME);
+    let exe = if installed.is_file() { installed } else { bundled_exe().map_err(|e| e.to_string())? };
     let owner = win::current_user().map_err(|e| e.to_string())?;
     if !elevated(&exe, &format!("--uninstall --owner {owner}"))? {
         return Ok(false);
     }
-    take_back().map_err(|e| format!("Lock screen control is off, but phones have to be paired again: {e}"))?;
+    take_back().map_err(|e| format!("Lock screen control is off, but the paired devices could not be taken back yet. Restart Remote Play to try again: {e}"))?;
     Ok(true)
 }
 
@@ -294,8 +303,7 @@ fn set_aside(handover: &Path) -> io::Result<()> {
         let _ = fs::remove_dir_all(handover);
         return Ok(());
     }
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    fs::rename(handover, handover.with_file_name(format!("handover-{t}")))
+    fs::rename(handover, handover.with_file_name(format!("handover-{}", unix_time())))
 }
 
 /// Copies the key, devices and accounts unless the service already has a `complete` set, so
@@ -358,14 +366,22 @@ fn uninstall(owner: Option<&str>) -> Result<bool, String> {
     let at = |what: &'static str| move |e: io::Error| format!("{what}: {e}");
     let (dir, data) = (install_dir().map_err(at("Program Files"))?, data_dir().map_err(at("Program Files"))?);
     stop_service().map_err(at("stopping the service"))?;
+    // First of all, so that a failure leaves everything as it was.
+    if let Some(owner) = owner.filter(|_| data.join("host_key.der").exists()) {
+        if let Err(e) = hand_over(owner, &data, &dir.join("handover")) {
+            let _ = register(&dir.join(EXE_NAME)); // starts it again
+            return Err(format!("handing back the paired devices: {e}"));
+        }
+    }
     unregister().map_err(at("removing the service"))?;
     if let Ok(before) = fs::read_to_string(data.join(OLD_POLICY)) {
         win::set_sas_policy(before.trim().parse().ok()).map_err(at("restoring the Ctrl+Alt+Del policy"))?;
     }
-    if let Some(owner) = owner {
-        hand_over(owner, &data, &dir.join("handover")).map_err(at("handing back the paired devices"))?;
+    let exe = dir.join(EXE_NAME);
+    if std::env::current_exe().is_ok_and(|me| me == exe) {
+        step_aside(&exe).map_err(at("moving the running setup out of the way"))?;
     }
-    let left = [data, dir.join(EXE_NAME), dir.join("ffmpeg.exe")];
+    let left = [data, exe, dir.join("ffmpeg.exe")];
     // The programs can stay in use for a moment after the service stopped.
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -383,9 +399,26 @@ fn uninstall(owner: Option<&str>) -> Result<bool, String> {
     Ok(true)
 }
 
+/// A running program can't delete itself, but it can be renamed. Windows removes it at the next
+/// start; the new name keeps that from hitting a service installed in the meantime.
+fn step_aside(exe: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    let old = exe.with_file_name(format!("removed-{}.exe", unix_time()));
+    fs::rename(exe, &old)?;
+    // SAFETY: the path outlives the call; null means delete.
+    if unsafe { MoveFileExW(wide(&old.display().to_string()).as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn hand_over(owner: &str, data: &Path, to: &Path) -> io::Result<()> {
     let access = Access::load(data)?;
-    let _ = fs::remove_dir_all(to);
+    set_aside(to)?;
     fs::create_dir(to)?;
     // The user gets in only once everything is written: with access to the folder, one of their
     // programs could swap it for a link and have these files written somewhere else.

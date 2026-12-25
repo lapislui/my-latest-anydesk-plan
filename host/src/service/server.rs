@@ -120,6 +120,12 @@ fn run() {
 /// Keeps the engine running with the current settings and network address.
 fn supervise(hub: &Arc<Hub>) {
     let stopping = || STOP.load(Ordering::Relaxed);
+    if !hub.configured.load(Ordering::Relaxed) {
+        hub.log("waiting for the PC app's settings".into());
+        while !hub.configured.load(Ordering::Relaxed) && !stopping() {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
     let until = Instant::now() + NETWORK_WAIT;
     while lan_ip().is_none() && Instant::now() < until && !stopping() {
         thread::sleep(Duration::from_millis(500));
@@ -180,6 +186,9 @@ struct Active {
 struct Hub {
     dir: PathBuf,
     config: Mutex<ServiceConfig>,
+    /// The app has sent its settings at least once. Until then nobody may connect: the defaults
+    /// could allow more than the user chose.
+    configured: AtomicBool,
     access: Mutex<Access>,
     links: Mutex<Vec<Arc<Link>>>,
     engine: Mutex<Option<Sender<Command>>>,
@@ -192,13 +201,14 @@ struct Hub {
 impl Hub {
     fn open(dir: PathBuf) -> Result<Hub, String> {
         let access = Access::load(&dir).map_err(|e| e.to_string())?;
-        let config = fs::read_to_string(dir.join(CONFIG_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let config: Option<ServiceConfig> = fs::read_to_string(dir.join(CONFIG_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok());
         let log_path = dir.join("service.log");
         let big = fs::metadata(&log_path).is_ok_and(|m| m.len() > 2 << 20);
         let log_file = OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(log_path).ok();
         Ok(Hub {
             dir,
-            config: Mutex::new(config),
+            configured: AtomicBool::new(config.is_some()),
+            config: Mutex::new(config.unwrap_or_default()),
             access: Mutex::new(access),
             links: Mutex::new(Vec::new()),
             engine: Mutex::new(None),
@@ -329,13 +339,14 @@ impl Hub {
     /// Takes over the app's settings; returns whether the engine must restart for them.
     fn set_config(&self, new: ServiceConfig) -> bool {
         let mut cur = self.config.lock().unwrap();
-        if *cur == new {
+        if *cur == new && self.configured.load(Ordering::Relaxed) {
             return false;
         }
         if let Ok(t) = serde_json::to_string_pretty(&new) {
             let _ = fs::write(self.dir.join(CONFIG_FILE), t);
         }
         *cur = new;
+        self.configured.store(true, Ordering::Relaxed);
         true
     }
 }
@@ -454,10 +465,19 @@ struct Sessions {
 impl Front for Sessions {
     fn admits(&mut self, device: &Device) -> bool {
         let user = self.hub.current_app().map(|l| l.caller.user.clone());
+        let known = self.hub.access.lock().unwrap().device(&device.id).is_some();
         let mut access = self.hub.access.lock().unwrap();
         let ok = access.admits(device, user.as_deref());
         if let Err(e) = access.save() {
             self.hub.log(format!("could not save access.json: {e}"));
+        }
+        if !ok && !known {
+            // It just logged in or paired, but belongs to nobody. Forget it, or it would count as
+            // the next user's device when it comes back.
+            let forgotten = PairedDevices::load(&self.hub.dir).and_then(|mut d| d.remove_id(&device.id));
+            if let Err(e) = forgotten {
+                self.hub.log(format!("could not forget a refused device: {e}"));
+            }
         }
         ok
     }
@@ -472,10 +492,16 @@ impl Front for Sessions {
         cmds: &Receiver<Command>,
     ) -> Result<SessionEnd, String> {
         self.count = self.count.wrapping_add(1);
-        let full = self.hub.access.lock().unwrap().is_full(&device.id);
         // Few: video that can't be sent yet must wait at the encoder, not here.
         let (up, received) = sync_channel(4);
         *self.hub.session.lock().unwrap() = Some(Active { number: self.count, device: device.id.clone(), up: up.clone() });
+        // Read after the line above: a change of the device's rights either shows here already or
+        // finds the session there and ends it.
+        let rights = self.hub.access.lock().unwrap().device(&device.id).map(|e| e.full);
+        let Some(full) = rights else {
+            *self.hub.session.lock().unwrap() = None;
+            return Err("this device was just removed".into());
+        };
         let config = self.hub.config.lock().unwrap().clone();
         let no_input = config.no_input;
         let mut ends = Desk {
@@ -531,6 +557,11 @@ fn index(side: Side) -> usize {
 }
 
 impl Desk {
+    /// The app of the user at the screen, if this device may use it.
+    fn usable_app(&self) -> Option<Arc<Link>> {
+        self.hub.current_app().filter(|l| self.full || self.hub.access.lock().unwrap().owns_device(&l.caller.user, &self.device))
+    }
+
     fn worker(&mut self, side: Side) -> Option<&Worker> {
         let i = index(side);
         let session = win::console_session()?;
@@ -557,7 +588,7 @@ impl Desk {
 
 impl Ends for Desk {
     fn app_ready(&mut self) -> bool {
-        self.hub.current_app().is_some_and(|l| self.full || self.hub.access.lock().unwrap().owns_device(&l.caller.user, &self.device))
+        self.usable_app().is_some()
     }
 
     fn app_gone(&mut self) -> bool {
@@ -580,9 +611,13 @@ impl Ends for Desk {
     }
 
     fn app_start(&mut self) {
-        self.app = self.hub.current_app();
-        if let Some(a) = &self.app {
-            let _ = a.pipe.send(&ToApp::SessionStart { session: self.number, remote: self.remote, full: self.full });
+        // Asked again: another user can have come to the screen since `app_ready`.
+        self.app = self.usable_app();
+        match &self.app {
+            Some(a) => {
+                let _ = a.pipe.send(&ToApp::SessionStart { session: self.number, remote: self.remote, full: self.full });
+            }
+            None => self.gone = true,
         }
     }
 

@@ -46,7 +46,16 @@ user's rights.
 7. The firewall rules the service writes open only its own program, and it never removes other
    programs' rules: the port comes from the app without a Windows prompt.
 
+8. The service accepts nobody until the app has sent its settings once, so it never opens a route
+   or a kind of login the user had switched off.
+
 ## Known limits
+
+- The app's settings (routes, kinds of login, input on or off) can be changed by any program of
+  the user at the screen, with the service as without it. None of them allows a new device on the
+  lock screen.
+- Turning the service off gives back only the devices and accounts of the user who does it. Other
+  Windows users of the PC have to pair again.
 
 - The installer isn't signed, so the UAC prompt says "Unknown publisher".
 - Until the first setup runs, the app folder is writable by the user's programs. Setup checks

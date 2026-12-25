@@ -6,7 +6,7 @@
   StrCmp $R9 "" rph_no_service
   MessageBox MB_YESNO|MB_ICONQUESTION "Lock screen and admin prompt control is on. Remove it too?$\r$\n$\r$\nYes also deletes the paired devices and accounts, so every phone has to be paired again.$\r$\nNo keeps it running. Choose No if you are updating Remote Play." /SD IDNO IDNO rph_no_service
   rph_remove_service:
-  ExecShellWait "runas" "$INSTDIR\remote-play-service.exe" "--uninstall"
+  ExecShellWait "runas" "$PROGRAMFILES64\Remote Play Service\remote-play-service.exe" "--uninstall"
   ; Still there if the Windows prompt was declined or the removal failed.
   ReadRegStr $R9 HKLM "SYSTEM\CurrentControlSet\Services\RemotePlayService" "ImagePath"
   StrCmp $R9 "" rph_no_service

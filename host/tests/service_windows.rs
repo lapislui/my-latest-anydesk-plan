@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use rph_host::config::CapturePath;
 use rph_host::identity::{self, HostIdentity, PairedDevices};
-use rph_host::service::{client, setup, store, win, Reply, Request};
+use rph_host::service::pipe::{Pipe, APP_PIPE};
+use rph_host::service::{client, setup, store, win, Reply, Request, ServiceConfig, ToService, EXE_NAME, IPC_VERSION};
 use rph_host::{protocol, Config, Engine, Event};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -148,13 +149,16 @@ fn lock_screen_from_a_phone() {
     let tail: Vec<&str> = log.lines().rev().take(60).collect();
     println!("::notice title=service.log::{}", tail.into_iter().rev().collect::<Vec<_>>().join("%0A"));
     let me = win::current_user().unwrap();
-    let removed = service(&["--uninstall", "--quiet", "--owner", &me]);
+    // With the installed copy, as the app does it.
+    let installed = setup::data_dir().unwrap().with_file_name(EXE_NAME);
+    let removed = Command::new(&installed).args(["--uninstall", "--quiet", "--owner", &me]).status().map(|s| s.code());
     if let Err(e) = result {
         let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
         note(&format!("FAILED: {}", why.unwrap_or_default().replace('\n', "%0A")));
         std::panic::resume_unwind(e);
     }
-    assert_eq!(removed, 0);
+    assert_eq!(removed.unwrap(), Some(0));
+    assert!(!installed.exists());
     assert!(!setup::is_registered());
     assert!(!setup::data_dir().unwrap().exists());
     let back = setup::data_dir().unwrap().with_file_name("handover");
@@ -181,6 +185,19 @@ fn run() {
     assert_eq!(service(&[&install[..], &["--allow", &id]].concat()), setup::EXIT_FAILED);
     assert!(!setup::is_registered());
     assert_eq!(service(&install), 0);
+    // The service waits for the app's settings before it lets anyone in.
+    assert!(Phone::connect(&cert, &allowed).is_err());
+    let start = Instant::now();
+    let app = loop {
+        match Pipe::connect(APP_PIPE) {
+            Ok(p) => break p,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "the service's pipe: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    app.send(&ToService::Hello { version: IPC_VERSION, config: ServiceConfig::default() }).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    drop(app);
     let start = Instant::now();
     let allow = || client::ask(Request::SetFull { id: id.clone(), on: true });
     while let Err(e) = allow() {
