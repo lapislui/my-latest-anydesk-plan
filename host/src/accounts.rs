@@ -123,7 +123,7 @@ impl Accounts {
         self.save().map_err(|e| format!("could not save accounts: {e}"))
     }
 
-    fn save(&self) -> io::Result<()> {
+    pub(crate) fn save(&self) -> io::Result<()> {
         if let Some(d) = self.path.parent() {
             fs::create_dir_all(d)?;
         }

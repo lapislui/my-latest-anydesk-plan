@@ -321,13 +321,6 @@ impl Hub {
                 }
                 return Ok(Reply::Accounts(accounts.list().into_iter().filter(|a| access.account_owner(&a.user) == Some(&who.user)).collect()));
             }
-            Request::Export => {
-                let accounts = Accounts::load(&self.dir).map_err(io)?;
-                return Ok(Reply::Export {
-                    devices: devices.list().iter().filter(|(id, _)| access.owns_device(&who.user, id)).cloned().collect(),
-                    accounts: accounts.all().iter().filter(|a| access.account_owner(&a.user) == Some(&who.user)).cloned().collect(),
-                });
-            }
         }
         let list = devices.list().iter().filter(|(id, _)| may_touch(&access, id));
         Ok(Reply::Devices(list.map(|(id, name)| DeviceInfo { id: id.clone(), name: name.clone(), full: access.is_full(id) }).collect()))

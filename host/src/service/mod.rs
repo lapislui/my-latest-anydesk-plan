@@ -132,15 +132,12 @@ pub enum Request {
     ListAccounts,
     SetAccount { user: String, kind: Kind, secret: String },
     RemoveAccount { user: String },
-    /// The user's devices and accounts in file form, to go on without the service.
-    Export,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     Devices(Vec<DeviceInfo>),
     Accounts(Vec<AccountInfo>),
-    Export { devices: Vec<(String, String)>, accounts: Vec<crate::accounts::Account> },
     Error(String),
 }
 

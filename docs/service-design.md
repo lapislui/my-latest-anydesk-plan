@@ -35,6 +35,8 @@ user's rights.
    admin prompt.
 3. Keys, devices and accounts live in `C:\Program Files\Remote Play Service\data`, open to SYSTEM
    and administrators only. The programs run from Program Files, never from the user's folder.
+   The PC's TLS key moves there too and the user's copy is deleted: with it, the user's other
+   programs could pose as this PC and collect the phone's token.
 4. Settings from the app can't name a program to run; numbers are clamped (`ServiceConfig`).
 5. A device belongs to the Windows user who paired it and doesn't reach another user's session
    unless an administrator allowed it.
@@ -46,6 +48,8 @@ user's rights.
 - The installer isn't signed, so the UAC prompt says "Unknown publisher".
 - Until the first setup runs, the app folder is writable by the user's programs. Setup checks
   ffmpeg's hash and loads system libraries from System32 only, but can't vouch for itself unsigned.
+  Likewise, malware already on the PC before the switch could have copied the TLS key; pairing
+  again with a new key would rule that out.
 - The service parses network input as SYSTEM. It is memory-safe Rust and authentication comes
   first, but a lower-privileged network process would be better still.
 - BitLocker PIN and BIOS screens come before Windows; no software can show them.

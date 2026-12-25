@@ -43,6 +43,14 @@ pub fn data_dir() -> io::Result<PathBuf> {
     Ok(install_dir()?.join("data"))
 }
 
+/// Where `uninstall` leaves the key, devices and accounts for the app to take back. Only the user
+/// who turned the service off can open it.
+fn handover_dir() -> io::Result<PathBuf> {
+    Ok(install_dir()?.join("handover"))
+}
+
+const HANDOVER: [&str; 4] = ["host_cert.der", "host_key.der", "paired.txt", "accounts.json"];
+
 // ---- For the PC app ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,34 +103,32 @@ pub fn turn_on(ids: &[String]) -> Result<bool, String> {
     if !ids.is_empty() {
         args.push_str(&format!(" --allow {}", ids.join(",")));
     }
-    elevated(&exe, &args)
+    let done = elevated(&exe, &args)?;
+    if done {
+        // From now on the key opens more than this user's desktop, so no copy may stay where the
+        // user's other programs can read it: with it they could pose as this PC to the phone.
+        let _ = fs::remove_file(from.join("host_key.der"));
+    }
+    Ok(done)
 }
 
-/// Removes the service and takes this user's devices and accounts back to the app.
+/// Removes the service and takes the key and this user's devices and accounts back to the app.
 pub fn turn_off() -> Result<bool, String> {
-    let kept = ask(Request::Export);
-    if !elevated(&bundled_exe().map_err(|e| e.to_string())?, "--uninstall")? {
+    let exe = bundled_exe().map_err(|e| e.to_string())?;
+    let owner = win::current_user().map_err(|e| e.to_string())?;
+    if !elevated(&exe, &format!("--uninstall --owner {owner}"))? {
         return Ok(false);
     }
-    if let Ok(Reply::Export { devices, accounts }) = kept {
-        let dir = identity::data_dir();
-        let restore = || -> io::Result<()> {
-            let mut d = PairedDevices::load(&dir)?;
-            d.clear()?; // devices removed meanwhile must not come back
-            for (id, name) in &devices {
-                d.add_id(id, name)?;
-            }
-            let mut a = Accounts::load(&dir)?;
-            for old in a.list() {
-                a.remove(&old.user).map_err(io::Error::other)?;
-            }
-            for account in accounts {
-                a.import(account)?;
-            }
-            Ok(())
-        };
-        restore().map_err(|e| format!("lock screen control is off, but the device list could not be saved: {e}"))?;
-    }
+    let take = || -> io::Result<()> {
+        let (back, dir) = (handover_dir()?, identity::data_dir());
+        fs::create_dir_all(&dir)?;
+        for file in HANDOVER {
+            fs::copy(back.join(file), dir.join(file))?;
+            let _ = fs::remove_file(back.join(file));
+        }
+        Ok(())
+    };
+    take().map_err(|e| format!("Lock screen control is off, but phones have to be paired again: {e}"))?;
     Ok(true)
 }
 
@@ -150,7 +156,7 @@ pub fn command(args: &[String]) -> Option<i32> {
                 _ => Err("--install needs --owner and --from".into()),
             }
         }
-        "--uninstall" => uninstall(),
+        "--uninstall" => uninstall(value("--owner").as_deref()),
         "--allow-device" => value("--allow-device").ok_or_else(|| "which device?".to_string()).and_then(|id| allow_device(&id)),
         _ => return None,
     };
@@ -225,7 +231,8 @@ fn install(args: &Args, quiet: bool) -> Result<bool, String> {
     if !data.exists() {
         fs::create_dir(&data).map_err(at("creating the data folder"))?;
     }
-    lock_down(&data).map_err(at("protecting the data folder"))?;
+    let _ = fs::remove_dir_all(dir.join("handover")); // from an earlier time it was turned off
+    lock_down(&data, None).map_err(at("protecting the data folder"))?;
     if let Err(e) = bring_over(args, &data) {
         return Err(format!("taking over the paired devices: {e}"));
     }
@@ -265,11 +272,12 @@ fn bring_over(args: &Args, data: &Path) -> io::Result<()> {
     access.save()
 }
 
-/// Only SYSTEM and administrators may look inside.
-fn lock_down(dir: &Path) -> io::Result<()> {
+/// Only SYSTEM and administrators may look inside, and `user` (a SID) if given.
+fn lock_down(dir: &Path, user: Option<&str>) -> io::Result<()> {
     let ok = Command::new(win::system_dir()?.join("icacls.exe"))
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
+        .args(user.map(|u| format!("*{u}:(OI)(CI)M")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()?
@@ -281,27 +289,58 @@ fn lock_down(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn uninstall() -> Result<bool, String> {
+/// Removes the service. With an `owner`, leaves that user's part of the data for the app.
+fn uninstall(owner: Option<&str>) -> Result<bool, String> {
     if !win::running_as_admin() {
         return Err("this needs administrator rights".into());
     }
     let at = |what: &'static str| move |e: io::Error| format!("{what}: {e}");
+    let (dir, data) = (install_dir().map_err(at("Program Files"))?, data_dir().map_err(at("Program Files"))?);
     stop_service().map_err(at("stopping the service"))?;
     unregister().map_err(at("removing the service"))?;
-    if let Ok(before) = fs::read_to_string(data_dir().map_err(at("Program Files"))?.join(OLD_POLICY)) {
+    if let Ok(before) = fs::read_to_string(data.join(OLD_POLICY)) {
         win::set_sas_policy(before.trim().parse().ok()).map_err(at("restoring the Ctrl+Alt+Del policy"))?;
     }
-    let dir = install_dir().map_err(at("Program Files"))?;
+    if let Some(owner) = owner {
+        hand_over(owner, &data, &dir.join("handover")).map_err(at("handing back the paired devices"))?;
+    }
+    let left = [data, dir.join(EXE_NAME), dir.join("ffmpeg.exe")];
     // The programs can stay in use for a moment after the service stopped.
     let until = Instant::now() + Duration::from_secs(10);
     loop {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => return Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(e) if Instant::now() > until => return Err(format!("removing {}: {e}", dir.display())),
-            Err(_) => thread::sleep(Duration::from_millis(300)),
+        let failed = left.iter().find_map(|p| {
+            let r = if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
+            r.err().filter(|e| e.kind() != io::ErrorKind::NotFound).map(|e| (p, e))
+        });
+        match failed {
+            None => break,
+            Some((p, e)) if Instant::now() > until => return Err(format!("removing {}: {e}", p.display())),
+            Some(_) => thread::sleep(Duration::from_millis(300)),
         }
     }
+    let _ = fs::remove_dir(&dir); // stays if there is a handover
+    Ok(true)
+}
+
+fn hand_over(owner: &str, data: &Path, to: &Path) -> io::Result<()> {
+    let access = Access::load(data)?;
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir(to)?;
+    lock_down(to, Some(owner))?;
+    for file in ["host_cert.der", "host_key.der"] {
+        fs::copy(data.join(file), to.join(file))?;
+    }
+    let mut devices = PairedDevices::load(to)?;
+    devices.clear()?; // writes the file even if no device follows
+    for (id, name) in PairedDevices::load(data)?.list().iter().filter(|(id, _)| access.owns_device(owner, id)) {
+        devices.add_id(id, name)?;
+    }
+    let mut accounts = Accounts::load(to)?;
+    accounts.save()?;
+    for a in Accounts::load(data)?.all().iter().filter(|a| access.account_owner(&a.user) == Some(owner)) {
+        accounts.import(a.clone())?;
+    }
+    Ok(())
 }
 
 // ---- Service manager ----

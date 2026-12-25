@@ -1,6 +1,7 @@
 //! Installs the real service and streams from it, so it only runs on GitHub's throw-away
 //! machines (elevated, RPH_SERVICE_TEST=1). Progress goes out as workflow notices.
 #![cfg(windows)]
+#![allow(deprecated)] // ring as the TLS provider, as in the host
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -115,7 +116,8 @@ fn lock_screen_from_a_phone() {
     // One annotation: GitHub shows only the first ten.
     let tail: Vec<&str> = log.lines().rev().take(60).collect();
     println!("::notice title=service.log::{}", tail.into_iter().rev().collect::<Vec<_>>().join("%0A"));
-    let removed = service(&["--uninstall", "--quiet"]);
+    let me = win::current_user().unwrap();
+    let removed = service(&["--uninstall", "--quiet", "--owner", &me]);
     if let Err(e) = result {
         let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
         note(&format!("FAILED: {}", why.unwrap_or_default().replace('\n', "%0A")));
@@ -124,6 +126,10 @@ fn lock_screen_from_a_phone() {
     assert_eq!(removed, 0);
     assert!(!setup::is_registered());
     assert!(!setup::data_dir().unwrap().exists());
+    let back = setup::data_dir().unwrap().with_file_name("handover");
+    let devices = PairedDevices::load(&back).unwrap();
+    assert_eq!(devices.names(), ["Allowed"], "the app gets the paired phones back, without the removed one");
+    assert!(back.join("host_key.der").exists() && back.join("accounts.json").exists());
 }
 
 fn run() {
