@@ -49,12 +49,15 @@ jobs:
           export RPH_FFMPEG="$(cygpath -w "$PWD/../desktop/src-tauri/ffmpeg.exe")"
           cargo test --release --test video_windows -- --nocapture --test-threads=1
 
+      # Also after a failed test above, which still fails the job: they don't depend on each other.
       - name: Lock screen service
+        if: ${{ !cancelled() }}
         run: |
           (cd ../../host && cargo build --release --bin remote-play-service)
           cp ../../host/target/release/remote-play-service.exe .
 
       - name: Test the service (installs it, locks this machine, removes it)
+        if: ${{ !cancelled() }}
         working-directory: host
         timeout-minutes: 8
         env:
