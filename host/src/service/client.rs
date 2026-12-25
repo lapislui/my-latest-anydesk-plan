@@ -15,7 +15,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use super::pipe::{split_data, Frame, Pipe, APP_PIPE};
 use super::win::{wide, Handle};
 use super::{Reply, Request, ServiceConfig, ToApp, ToService, IPC_VERSION};
-use crate::config::{CapturePath, Config};
+use crate::config::Config;
+use crate::encoder::Way;
 use crate::engine::{serve, Command, Event, SessionEnd, SessionHost, Sink};
 use crate::gamepad::{self, PadStatus};
 use crate::tls::Channel;
@@ -60,7 +61,7 @@ pub fn run_elevated(exe: &Path, args: &str) -> Result<Option<u32>, String> {
 
 /// The app's engine while the service is on. Returns when told to stop.
 pub fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String> {
-    let known_path = Arc::new(Mutex::new(None));
+    let known_way = Arc::new(Mutex::new(None));
     loop {
         let Some(pipe) = connect(cmds)? else { return Ok(()) };
         let pipe = Arc::new(pipe);
@@ -69,7 +70,7 @@ pub fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), St
         let pad = if cfg.no_gamepad { PadStatus::Off } else { gamepad::probe() };
         sink(Event::Gamepad { status: pad.name().into() });
 
-        let mut link = Linked { cfg, sink, pipe: Arc::clone(&pipe), known_path: Arc::clone(&known_path), session: None, phone: None };
+        let mut link = Linked { cfg, sink, pipe: Arc::clone(&pipe), known_way: Arc::clone(&known_way), session: None, phone: None };
         let (tx, frames) = channel();
         let reader = Arc::clone(&pipe);
         let reading = thread::spawn(move || {
@@ -127,7 +128,7 @@ struct Linked<'a> {
     cfg: &'a Config,
     sink: &'a Sink,
     pipe: Arc<Pipe>,
-    known_path: Arc<Mutex<Option<CapturePath>>>,
+    known_way: Arc<Mutex<Option<Way>>>,
     session: Option<Session>,
     /// Name of the connected phone.
     phone: Option<String>,
@@ -194,12 +195,12 @@ impl Linked<'_> {
         let pipe = Arc::clone(&self.pipe);
         let cfg = self.cfg.clone();
         let pad = if cfg.no_gamepad { PadStatus::Off } else { gamepad::probe() };
-        let mut host = AppHost { sink: Arc::clone(self.sink), known_path: *self.known_path.lock().unwrap(), pad, full };
-        let known_path = Arc::clone(&self.known_path);
+        let mut host = AppHost { sink: Arc::clone(self.sink), known_way: *self.known_way.lock().unwrap(), pad, full };
+        let known_way = Arc::clone(&self.known_way);
         let thread = thread::spawn(move || {
             let mut ch = PipeChannel { pipe: Arc::clone(&pipe), number, rx };
             let end = serve(&mut ch, &cfg, &mut host, &cmds_rx, remote);
-            *known_path.lock().unwrap() = host.known_path;
+            *known_way.lock().unwrap() = host.known_way;
             // PhoneLeft and Stop are how the service itself ends it.
             if let Err(e) = end {
                 let _ = pipe.send(&ToService::SessionEnded { session: number, error: Some(e) });
@@ -222,7 +223,7 @@ impl Linked<'_> {
 
 struct AppHost {
     sink: Sink,
-    known_path: Option<CapturePath>,
+    known_way: Option<Way>,
     pad: PadStatus,
     full: bool,
 }
@@ -231,8 +232,8 @@ impl SessionHost for AppHost {
     fn sink(&self) -> Sink {
         Arc::clone(&self.sink)
     }
-    fn known_path(&mut self) -> &mut Option<CapturePath> {
-        &mut self.known_path
+    fn known_way(&mut self) -> &mut Option<Way> {
+        &mut self.known_way
     }
     fn pad(&self) -> PadStatus {
         self.pad

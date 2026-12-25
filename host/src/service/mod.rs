@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{AccountInfo, Kind};
-use crate::config::{CapturePath, Codec, Config, Routes};
+use crate::config::{CapturePath, Chip, Codec, Config, Routes};
 use crate::engine::{Command, Event};
 
 /// Name the service is registered under.
@@ -71,6 +71,8 @@ pub struct ServiceConfig {
     pub bitrate_mbps: u32,
     pub display: u32,
     pub hevc: bool,
+    #[serde(default)]
+    pub encoder: Option<Chip>,
 }
 
 impl ServiceConfig {
@@ -84,6 +86,7 @@ impl ServiceConfig {
             bitrate_mbps: c.bitrate_mbps,
             display: c.display,
             hevc: c.codec == Codec::Hevc,
+            encoder: c.encoder,
         }
     }
 
@@ -101,6 +104,7 @@ impl ServiceConfig {
             fps: 30,
             display: self.display.min(15),
             codec: if self.hevc { Codec::Hevc } else { Codec::H264 },
+            encoder: self.encoder,
             path: CapturePath::Copy,
             ..Config::default()
         }

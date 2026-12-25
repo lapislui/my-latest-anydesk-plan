@@ -6,7 +6,7 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 
 | Folder | What it is |
 | --- | --- |
-| `host/` | Rust library + console host: screen capture and NVIDIA H.264 encoding (via ffmpeg), PC sound capture, mouse/keyboard injection, clipboard, pairing and TLS |
+| `host/` | Rust library + console host: screen capture and video encoding on NVIDIA, Intel or AMD graphics or the processor (via ffmpeg), PC sound capture, mouse/keyboard injection, clipboard, pairing and TLS |
 | `desktop/` | The PC app (Tauri 2): tray icon, starts with Windows, pairing QR, paired phones, settings. Runs the host library inside |
 | `docs/ai-studio-prompt.md` | Complete spec for the phone app. Paste it into Google AI Studio to build or update the APK |
 | `android/` | Older hand-written reference app (protocol v2, Phase 1.5). Not compatible with the Phase 2 PC app; use the AI Studio prompt |
@@ -22,6 +22,8 @@ Plan and architecture: see the project plan doc. This repo is built one phase at
 7. Phase 6: polish: file transfer both ways, monitor switching from the phone (built, testing)
 
 8. Lock screen and admin prompts: a Windows service that lets devices you choose unlock the PC, sign in after a restart and answer admin prompts (built, testing). Design: [docs/service-design.md](docs/service-design.md)
+
+9. Any PC as the host: Intel and AMD graphics next to NVIDIA, a slower mode for PCs without any of them, Windows 10, waking a sleeping monitor (built, Intel and AMD not yet tried on real hardware)
 
 Not built (each needs its own Windows driver, so they stay out for now): a virtual display that matches the phone's screen, and muting the PC speakers while streaming.
 
@@ -73,20 +75,22 @@ The phone tries three routes in order: home Wi-Fi, then your VPN, then a port on
 
 ### Settings (PC app)
 
-Control, sound, clipboard, gamepad and start-with-Windows switches; connection routes; quality (Mbit/s), frame rate, monitor, video codec (H.264 / H.265), port, capture path, custom ffmpeg path. Saved in `%APPDATA%\RemotePlay\settings.json`. The activity log is also written to `%APPDATA%\RemotePlay\remote-play.log`.
+Control, sound, clipboard, gamepad and start-with-Windows switches; connection routes; quality (Mbit/s), frame rate, monitor, video codec (H.264 / H.265), video chip, port, capture path, custom ffmpeg path. Saved in `%APPDATA%\RemotePlay\settings.json`. The activity log is also written to `%APPDATA%\RemotePlay\remote-play.log`.
 
 Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that folder to reset everything. While lock screen control is on, the host data is in `C:\Program Files\Remote Play Service\data` instead, open to administrators only; turning it off moves the data back.
 
 ### Console host (optional)
 
-`rph-host.exe` (Actions → **Windows host**) runs the same engine in a terminal. Options: `--pair`, `--unpair-all`, `--bitrate 20`, `--fps 60`, `--display 0`, `--path auto|direct|copy`, `--codec h264|hevc`, `--port 47900`, `--ffmpeg <path>`, `--no-firewall`, `--no-audio`, `--no-input`, `--no-clipboard`, `--no-gamepad`, `--no-lan`, `--no-tailscale`, `--no-internet`. Don't run it and the PC app at the same time (same port).
+`rph-host.exe` (Actions → **Windows host**) runs the same engine in a terminal. Options: `--pair`, `--unpair-all`, `--bitrate 20`, `--fps 60`, `--display 0`, `--path auto|direct|copy`, `--codec h264|hevc`, `--encoder auto|nvidia|intel|amd|processor`, `--port 47900`, `--ffmpeg <path>`, `--no-firewall`, `--no-audio`, `--no-input`, `--no-clipboard`, `--no-gamepad`, `--no-lan`, `--no-tailscale`, `--no-internet`. Don't run it and the PC app at the same time (same port).
 
 ### Troubleshooting
 
 - **"This PC's security key does not match"** on the phone: the host data folder was reset. Unpair on the phone and pair again.
 - **"The PC doesn't know this phone"**: it was removed in the PC app. Click **Show QR code** and scan again.
 - **"This PC runs a different version"**: the phone app and PC app speak different protocol versions. Update both.
-- **No frames from the direct path**: normal on hybrid-graphics laptops; it falls back to the copy path automatically.
+- **"no video from NVIDIA H.264, direct path"** in the activity log: normal on hybrid-graphics laptops; it goes on to the copy path automatically.
+- **Which chip makes the picture**: the PC app shows it while streaming ("60 fps · 18.2 Mbit/s · Intel H.264"). Automatic takes NVIDIA first, then the graphics chip that drives the screen, then the processor. Settings → Video chip picks one by hand.
+- **"The processor does it"**: no graphics chip could compress the video, so it runs at 30 fps and at most 1080p, and uses a lot of the processor. Update the graphics driver from Intel, AMD or NVIDIA.
 - **Clicks don't reach one window**: Windows blocks input into programs running as administrator (and admin prompts). Turning on **Lock screen and admin prompts** covers the prompts; a program that already runs as administrator still needs Remote Play started as administrator.
 - **Game doesn't react to the gamepad**: the PC app's Game controller box must say Ready. If it asks for the driver, install ViGEmBus and click "check again".
 - **Connection timed out**: PC and phone on different Wi-Fi, the network is set to Public, or you clicked No on the permission prompt (restart the app to be asked again).

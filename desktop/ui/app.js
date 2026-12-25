@@ -33,7 +33,7 @@ function renderStatus(s) {
   let sub = "";
   if (s.state === "ready" && s.address) sub = `Home network address ${s.address}`;
   if (s.state === "streaming") {
-    sub = s.fps != null ? `${s.fps.toFixed(0)} fps · ${s.mbps.toFixed(1)} Mbit/s` : "Starting video…";
+    sub = s.fps != null ? `${s.fps.toFixed(0)} fps · ${s.mbps.toFixed(1)} Mbit/s · ${s.video}` : "Starting video…";
   }
   $("status-sub").textContent = sub;
   $("disconnect").hidden = s.state !== "streaming";
@@ -313,6 +313,7 @@ $("settings").addEventListener("submit", async (e) => {
     allow_vpn: currentSettings.allow_vpn,
     allow_internet: currentSettings.allow_internet,
     codec: f.elements.codec.value,
+    encoder: f.elements.encoder.value,
     gamepad: f.elements.gamepad.checked,
     allow_requests: currentSettings.allow_requests,
     allow_accounts: currentSettings.allow_accounts,
