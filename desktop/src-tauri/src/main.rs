@@ -6,6 +6,7 @@
 
 mod hello;
 mod settings;
+mod updates;
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -18,6 +19,7 @@ use qrcode::QrCode;
 use rph_host::identity;
 use rph_host::accounts::{AccountInfo, Kind};
 use rph_host::service::{store, DeviceInfo};
+use rph_host::protocol::PHONE_APP;
 use rph_host::{discovery, displays, files, gamepad, library};
 use rph_host::{firewall, Command, Engine, Event};
 use serde::Serialize;
@@ -69,6 +71,8 @@ struct Status {
     code: Option<String>,
     /// A connection request waiting for Accept / Decline.
     request: Option<Request>,
+    /// The phone app that connected last is older than the one this PC app knows.
+    phone_app_old: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -149,7 +153,9 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(shared)
+        .manage(updates::Updates::default())
         .invoke_handler(tauri::generate_handler![
             get_status,
             get_log,
@@ -178,11 +184,16 @@ fn main() {
             secure_turn_on,
             secure_turn_off,
             secure_allow,
+            updates::get_update,
+            updates::check_update,
+            updates::install_update,
+            updates::open_releases,
         ])
         .setup(move |app| {
             build_tray(app.handle())?;
             apply_autostart(app.handle());
-            if !minimized {
+            let after_update = updates::start(app.handle());
+            if !minimized || after_update {
                 show_main(app.handle());
             }
             start_engine(app.handle());
@@ -366,6 +377,13 @@ fn on_event(app: &AppHandle, event: Event) {
             s.mbps = Some(mbps);
             s.video = Some(video);
         }),
+        Event::PhoneApp { version } => {
+            let old = version < PHONE_APP;
+            if old {
+                log_line(app, format!("this phone has an older phone app; version {PHONE_APP} goes with this PC app"));
+            }
+            update(app, |s| s.phone_app_old = old);
+        }
         Event::Gamepad { status } => update(app, |s| s.gamepad = Some(status)),
         Event::FileReceived { path } => update(app, |s| s.received = Some(path)),
         Event::Log(line) => log_line(app, line),

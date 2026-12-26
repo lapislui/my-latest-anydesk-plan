@@ -5,8 +5,12 @@ on:
     paths:
       - "host/**"
       - "desktop/**"
+      - ".github/scripts/**"
       - ".github/workflows/pc-app-windows.yml"
   workflow_dispatch:
+
+env:
+  TAURI_CLI: "@tauri-apps/cli@2.13.1"
 
 jobs:
   build:
@@ -16,6 +20,8 @@ jobs:
         # Windows Server 2022 is the closest GitHub has to Windows 10.
         os: [windows-latest, windows-2022]
     runs-on: ${{ matrix.os }}
+    env:
+      RESOURCES: '{"bundle":{"resources":{"ffmpeg.exe":"ffmpeg.exe","remote-play-service.exe":"remote-play-service.exe"}}}'
     defaults:
       run:
         shell: bash
@@ -66,8 +72,19 @@ jobs:
           cp ../desktop/src-tauri/{remote-play-service,ffmpeg}.exe .
           cargo test --release --test service_windows -- --nocapture
 
+      # Windows Server 2022 builds a copy that takes its updates from this machine, see the last step.
+      - name: Prepare the update test
+        if: matrix.os == 'windows-2022'
+        run: |
+          npx --yes "$TAURI_CLI" signer generate --ci -p "" -w "$RUNNER_TEMP/test.key" > /dev/null
+          echo "RPH_UPDATE_TEST=1" >> "$GITHUB_ENV"
+          jq -cn --arg key "$(cat "$RUNNER_TEMP/test.key.pub")" \
+            '{plugins: {updater: {pubkey: $key, endpoints: ["http://127.0.0.1:8123/latest.json"], dangerousInsecureTransportProtocol: true}}}' > update-test.json
+
       - name: Build installer
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config '{"bundle":{"resources":{"ffmpeg.exe":"ffmpeg.exe","remote-play-service.exe":"remote-play-service.exe"}}}'
+        run: |
+          test -f update-test.json || echo '{}' > update-test.json
+          npx --yes "$TAURI_CLI" build --bundles nsis --config "$RESOURCES" --config update-test.json
 
       - name: Portable folder
         run: |
@@ -104,3 +121,66 @@ jobs:
           name: remote-play-pc-portable
           path: dist/RemotePlay
           if-no-files-found: error
+
+      - name: An installed copy updates itself
+        if: matrix.os == 'windows-2022'
+        timeout-minutes: 25
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          mv target/release/bundle/nsis/*-setup.exe "$RUNNER_TEMP/old-setup.exe"
+          npx --yes "$TAURI_CLI" build --bundles nsis --config "$RESOURCES" --config update-test.json --config '{"version":"99.0.0"}'
+          mv target/release/bundle/nsis/*-setup.exe "$RUNNER_TEMP/site/new-setup.exe"
+          npx --yes "$TAURI_CLI" signer sign -f "$RUNNER_TEMP/test.key" -p "" --app-version 99.0.0 "$RUNNER_TEMP/site/new-setup.exe" > /dev/null
+          ../../.github/scripts/latest-json.sh 99.0.0 test http://127.0.0.1:8123/new-setup.exe "$RUNNER_TEMP/site/new-setup.exe.sig" > "$RUNNER_TEMP/site/latest.json"
+          pwsh ../../.github/scripts/update-test.ps1
+
+  # Publishes a version that has no release yet. The update key exists only in this job.
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is this a new version?
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/src-tauri/Cargo.toml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A failed lookup must not look like a missing release.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -qxF "v$version" <<< "$tags"; then
+            echo "::notice::v$version is already published. Raise the version in desktop/src-tauri/Cargo.toml to publish a new one."
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.new
+        with:
+          name: remote-play-pc-installer
+          path: installer
+
+      - name: Sign and publish
+        if: steps.version.outputs.new
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Add the update key as the repository secret TAURI_SIGNING_PRIVATE_KEY, then run this job again."
+            exit 1
+          fi
+          notes=$(awk -v v="$VERSION" '/^## /{on = ($2 == v); next} on' CHANGELOG.md | sed '/./,$!d')
+          if [ -z "$notes" ]; then echo "::error::CHANGELOG.md has no section for $VERSION"; exit 1; fi
+          file="RemotePlay-$VERSION-setup.exe"
+          mv installer/*-setup.exe "$file"
+          npx --yes "$TAURI_CLI" signer sign --app-version "$VERSION" "$file" > /dev/null
+          .github/scripts/latest-json.sh "$VERSION" "$notes" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$file" "$file.sig" > latest.json
+          gh release create "v$VERSION" "$file" latest.json docs/ai-studio-prompt.md --target "$GITHUB_SHA" --title "Remote Play $VERSION" --notes "$notes"

@@ -6,6 +6,8 @@ const $ = (id) => document.getElementById(id);
 let pairingExpiresAt = 0;
 let currentSettings = null;
 let lastStatus = null;
+let lastUpdate = null;
+let phoneNoteClosed = false;
 
 function vpnText(allow, vpns) {
   if (allow.allow_vpn === false) return "VPN: off (not the chosen connection mode).";
@@ -82,6 +84,7 @@ function renderStatus(s) {
   $("pc-id").textContent = s.pc_id || "…";
   $("check-code").textContent = s.code || "…";
   renderRequest(s.request);
+  $("phone-note").hidden = !s.phone_app_old || phoneNoteClosed;
 
   $("error").hidden = !s.error;
   $("error").textContent = s.error || "";
@@ -223,6 +226,7 @@ async function renderSecure(phones) {
   $("secure-on").hidden = state !== "off";
   $("secure-off").hidden = !on;
   $("secure-update").hidden = state !== "update";
+  $("service-note").hidden = state !== "update";
   $("secure-box").hidden = state === "unsupported";
   $("secure-text").textContent = {
     off: "Off. Your phone can't use the lock screen, sign in after a restart, or answer admin prompts. Tick the devices that may, then turn it on. Windows asks you once to confirm.",
@@ -268,7 +272,45 @@ $("secure-on").onclick = () => {
   secureChange("Waiting for the Windows prompt…", "secure_turn_on", { ids });
 };
 $("secure-update").onclick = () => secureChange("Waiting for the Windows prompt…", "secure_turn_on", { ids: [] });
+$("service-finish").onclick = () => {
+  showTab("access");
+  $("secure-update").click();
+};
 $("secure-off").onclick = () => secureChange("Waiting for the Windows prompt…", "secure_turn_off", {});
+
+// Updates of this app. They install by themselves; the banner is for people who are here.
+function renderUpdate(u) {
+  lastUpdate = u;
+  if (!u) return;
+  const auto = !currentSettings || currentSettings.auto_update;
+  const working = {
+    downloading: `Downloading version ${u.available}… ${u.percent}%`,
+    installing: `Installing version ${u.available}. This window closes and Remote Play starts again.`,
+  }[u.step];
+  $("update-note").hidden = !working && !u.available;
+  $("update-text").textContent = working
+    || (u.error && `${u.error}.`)
+    || `Version ${u.available} is out.${auto && !u.portable ? " It installs by itself once this window is closed and no device is connected." : ""}`;
+  $("update-text").title = u.notes;
+  $("update-now").hidden = !!working || u.portable;
+  $("update-get").hidden = !!working || !u.portable;
+  $("update-check").disabled = u.step !== "";
+  const news = u.step === "checking" ? "Checking…"
+    : u.error || (u.available ? `Version ${u.available} is out.` : u.checked ? "This is the newest version." : "");
+  $("version-text").textContent = `Version ${u.current}. ${news}`;
+}
+$("update-check").onclick = () => invoke("check_update").catch((e) => toast(String(e)));
+$("update-now").onclick = () => {
+  const phone = lastStatus && lastStatus.phone;
+  if (phone && !confirm(`${phone} is connected. Updating disconnects it for about a minute. Update now?`)) return;
+  invoke("install_update").catch((e) => toast(String(e)));
+};
+$("update-get").onclick = () => invoke("open_releases").catch((e) => toast(String(e)));
+$("phone-get").onclick = () => invoke("open_releases").catch((e) => toast(String(e)));
+$("phone-later").onclick = () => {
+  phoneNoteClosed = true;
+  $("phone-note").hidden = true;
+};
 
 function appendLog(line) {
   const pre = $("log");
@@ -317,11 +359,13 @@ $("settings").addEventListener("submit", async (e) => {
     gamepad: f.elements.gamepad.checked,
     allow_requests: currentSettings.allow_requests,
     allow_accounts: currentSettings.allow_accounts,
+    auto_update: f.elements.auto_update.checked,
   };
   $("settings-msg").textContent = "Saving…";
   try {
     await invoke("save_settings", { settings });
     currentSettings = settings;
+    renderUpdate(lastUpdate);
     $("settings-msg").textContent = "Saved.";
   } catch (err) {
     $("settings-msg").textContent = String(err);
@@ -563,10 +607,14 @@ document.addEventListener("keydown", (e) => {
 listen("status", (e) => renderStatus(e.payload));
 listen("log", (e) => appendLog(e.payload));
 listen("phones-changed", () => renderPhones());
+listen("update", (e) => renderUpdate(e.payload));
 
 (async () => {
   renderStatus(await invoke("get_status"));
   (await invoke("get_log")).forEach(appendLog);
   renderPhones();
-  loadSettings();
+  await loadSettings();
+  const u = await invoke("get_update");
+  renderUpdate(u);
+  if (u.just_updated) toast(`Updated to version ${u.current}`);
 })();
