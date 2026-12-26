@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
+use serde::{Deserialize, Serialize};
 
 use crate::accounts::{Accounts, Lockout};
 use crate::adapt::Adapter;
@@ -20,24 +21,25 @@ use crate::reach::{self, Guard, RouterPort, RouterState};
 use crate::vpn::{self, Via, Vpn};
 use crate::audio::{self, AudioCapture};
 use crate::clipboard::ClipboardSync;
-use crate::config::{CapturePath, Config, Routes};
-use crate::encoder::Encoder;
+use crate::config::{Chip, Config, Routes};
+use crate::encoder::{self, Encoder, Way};
 use crate::displays;
 use crate::files::{Inbox, OutPiece, Outbox};
 use crate::flv::EncodedFrame;
 use crate::gamepad::{self, Gamepads, PadStatus};
 use crate::identity::{self, HostIdentity, PairedDevices};
-use crate::input::Injector;
+use crate::input::{self, Injector};
 use crate::library;
 use crate::media::{MediaUpdate, MediaWatch};
 use crate::pairing::{self, PairingWindow};
 use crate::pointer::{self, PointerWatch};
 use crate::protocol::{self, InMsg};
-use crate::tls::{self, TlsChannel};
+use crate::tls::{self, Channel, TlsChannel};
 use crate::typing::{self, TypingWatch};
-use crate::{firewall, Log};
+use crate::wake::{self, Awake};
+use crate::{desktop, firewall, Log};
 
-/// How long to wait for ffmpeg's first frame before trying the next capture path.
+/// How long to wait for ffmpeg's first frame before trying the next way to get video.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
 /// If no frame arrives for this long mid-stream, the encoder is treated as dead.
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -59,16 +61,16 @@ const STREAM_TICK: Duration = Duration::from_millis(2);
 const PAUSED_TICK: Duration = Duration::from_millis(5);
 
 /// A VPN this PC is on, and where other devices on that VPN reach it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VpnAddress {
-    pub name: &'static str,
+    pub name: String,
     /// IP:port.
     pub address: String,
     /// A phone can join this VPN; the others only have PC apps.
     pub phone: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// Ready for phones at `address` (LAN IP:port).
     Listening { address: String, fingerprint: String, id: String, code: String },
@@ -84,8 +86,8 @@ pub enum Event {
     Paired { name: String },
     Connected { name: String, peer: String },
     Disconnected { name: String, error: Option<String> },
-    /// Sent every 5 s while streaming.
-    Stats { fps: f64, mbps: f64 },
+    /// Sent every 5 s while streaming. `video` says what makes the picture, like "Intel H.264".
+    Stats { fps: f64, mbps: f64, video: String },
     /// Whether virtual game controllers work: "ready", "missing" (ViGEmBus driver) or "off".
     Gamepad { status: String },
     /// A file from the phone was saved at `path`.
@@ -95,7 +97,7 @@ pub enum Event {
     Stopped { error: Option<String> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     OpenPairing,
     ClosePairing,
@@ -116,14 +118,71 @@ pub struct Engine {
     thread: Option<JoinHandle<()>>,
 }
 
+/// A device that proved who it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Device {
+    /// See `identity::token_id`.
+    pub id: String,
+    /// The account it just logged in with, if it did.
+    pub account: Option<String>,
+}
+
+/// Takes over the sessions when the engine runs inside the Windows service: the engine still
+/// listens and checks who connects, but the desktop belongs to other processes.
+pub trait Front: Send {
+    /// Whether this device may connect right now.
+    fn admits(&mut self, device: &Device) -> bool;
+    /// Runs one session until it ends.
+    fn serve(&mut self, ch: &mut dyn Channel, device: &Device, name: &str, remote: bool, host: &mut dyn SessionHost, cmds: &Receiver<Command>) -> Result<SessionEnd, String>;
+}
+
+/// What a running session needs from the program around it.
+pub trait SessionHost {
+    fn sink(&self) -> Sink;
+    /// How video worked last time, so later sessions skip what fails on this PC (on
+    /// hybrid-graphics laptops the direct path always fails). Never the processor: the next
+    /// session gives the graphics chip another chance.
+    fn known_way(&mut self) -> &mut Option<Way>;
+    fn pad(&self) -> PadStatus;
+    /// Handles a command that does not end the session. Returns it back if it does.
+    fn command(&mut self, cmd: Command) -> Option<Command>;
+    /// Called on every turn of the session's loop.
+    fn tick(&mut self);
+    /// The lock screen and admin prompts are shown to this device by the Windows service.
+    fn secure_covered(&self) -> bool {
+        false
+    }
+}
+
 impl Engine {
     pub fn start(cfg: Config, sink: impl Fn(Event) + Send + Sync + 'static) -> Engine {
-        let sink: Sink = Arc::new(sink);
+        Engine::spawn(Arc::new(sink), move |sink, cmds| run(&cfg, sink, cmds, None))
+    }
+
+    /// The PC app's engine: like `start`, or connected to the Windows service if that is on.
+    pub fn start_app(cfg: Config, sink: impl Fn(Event) + Send + Sync + 'static) -> Engine {
+        #[cfg(windows)]
+        if crate::service::setup::is_registered() {
+            return Engine::spawn(Arc::new(sink), move |sink, cmds| crate::service::client::run(&cfg, sink, cmds));
+        }
+        #[cfg(windows)]
+        if let Err(e) = crate::service::setup::recover() {
+            sink(Event::Log(format!("the paired devices could not be taken back from the Remote Play service yet: {e}")));
+        }
+        Engine::start(cfg, sink)
+    }
+
+    /// The engine inside the Windows service: `front` runs the sessions.
+    pub fn start_front(cfg: Config, sink: Sink, mut front: Box<dyn Front>) -> Engine {
+        Engine::spawn(sink, move |sink, cmds| run(&cfg, sink, cmds, Some(&mut *front)))
+    }
+
+    pub(crate) fn spawn(sink: Sink, body: impl FnOnce(&Sink, &Receiver<Command>) -> Result<(), String> + Send + 'static) -> Engine {
         let (tx, rx) = channel();
         let thread = thread::Builder::new()
             .name("engine".into())
             .spawn(move || {
-                let result = run(&cfg, &sink, &rx);
+                let result = body(&sink, &rx);
                 sink(Event::Stopped { error: result.err() });
             })
             .expect("spawn engine thread");
@@ -132,6 +191,15 @@ impl Engine {
 
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(cmd);
+    }
+
+    pub(crate) fn sender(&self) -> Sender<Command> {
+        self.tx.clone()
+    }
+
+    /// The engine thread has ended (it reported `Event::Stopped`).
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Asks the engine to stop and waits for it.
@@ -167,9 +235,7 @@ struct State<'a> {
     address: String,
     fingerprint: String,
     window: Option<PairingWindow>,
-    /// Capture path that worked last time, so later sessions skip paths that fail on this PC
-    /// (on hybrid-graphics laptops the direct path always fails).
-    known_path: Option<CapturePath>,
+    known_way: Option<Way>,
     port: u16,
     routes: Routes,
     router: Option<RouterPort>,
@@ -297,13 +363,32 @@ impl State<'_> {
     }
 }
 
-enum SessionEnd {
+impl SessionHost for State<'_> {
+    fn sink(&self) -> Sink {
+        Arc::clone(self.sink)
+    }
+    fn known_way(&mut self) -> &mut Option<Way> {
+        &mut self.known_way
+    }
+    fn pad(&self) -> PadStatus {
+        self.pad
+    }
+    fn command(&mut self, cmd: Command) -> Option<Command> {
+        State::command(self, cmd)
+    }
+    fn tick(&mut self) {
+        State::tick(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
     PhoneLeft,
     Disconnect,
     Stop,
 }
 
-fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String> {
+fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>, mut front: Option<&mut dyn Front>) -> Result<(), String> {
     let log: Log = {
         let s = Arc::clone(sink);
         Arc::new(move |m| s(Event::Log(m)))
@@ -344,7 +429,7 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         address,
         fingerprint: id.fingerprint(),
         window: None,
-        known_path: None,
+        known_way: None,
         port: cfg.port,
         routes: cfg.routes,
         router,
@@ -374,19 +459,23 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
     }
     st.report_reach();
     log(format!(
-        "settings: {} Mbit/s, {} fps, display {}, capture path {}, sound {}, control {}, clipboard {}",
+        "settings: {} Mbit/s, {} fps, display {}, video chip {}, capture path {}, sound {}, control {}, clipboard {}",
         cfg.bitrate_mbps,
         cfg.fps,
         cfg.display,
+        cfg.encoder.map_or("auto".into(), |c| c.to_string()),
         cfg.path,
         on_off(!cfg.no_audio),
         on_off(!cfg.no_input),
         on_off(!cfg.no_clipboard)
     ));
 
-    st.check_gamepad(cfg);
+    if front.is_none() {
+        st.check_gamepad(cfg);
+    }
     let paired = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
-    if cfg.pair || paired.is_empty() {
+    // The service starts before anyone signs in, when nobody could scan the code.
+    if cfg.pair || (paired.is_empty() && front.is_none()) {
         st.open_pairing();
     }
 
@@ -434,15 +523,15 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
         }
         // Re-read every time: the PC app may have removed a phone.
         let mut devices = PairedDevices::load(&dir).map_err(|e| format!("paired phones list: {e}"))?;
-        let admitted = admit(stream, &tls_cfg, &mut devices, &mut st, cfg, cmds, &peer);
+        let admitted = admit(stream, &tls_cfg, &mut devices, &mut st, cfg, cmds, &peer, &mut front);
         if st.stop_requested {
             return Ok(());
         }
         match admitted {
-            Ok((mut ch, name)) => {
+            Ok((mut ch, name, device)) => {
                 st.refresh_reach();
                 let internet = st.internet();
-                let phone_vpns: Vec<_> = st.vpn_addresses.iter().filter(|v| v.phone).map(|v| (v.address.clone(), v.name)).collect();
+                let phone_vpns: Vec<_> = st.vpn_addresses.iter().filter(|v| v.phone).map(|v| (v.address.clone(), v.name.as_str())).collect();
                 let info = protocol::host_info(&st.address, &phone_vpns, internet.as_deref(), &cfg.routes.code(), &discovery::pc_id(&st.fingerprint));
                 if ch.send(&protocol::encode_message(protocol::TYPE_HOST_INFO, 0, &info)).is_err() {
                     continue;
@@ -452,9 +541,14 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
                     Via::Internet => " over the internet".into(),
                     _ => format!(" over {}", via.describe()),
                 };
-                st.check_gamepad(cfg);
+                if front.is_none() {
+                    st.check_gamepad(cfg);
+                }
                 sink(Event::Connected { name: name.clone(), peer: format!("{peer}{how}") });
-                let end = serve(ch, cfg, &mut st, cmds, via.is_remote());
+                let end = match front.as_mut() {
+                    Some(f) => f.serve(&mut ch, &device, &name, via.is_remote(), &mut st, cmds),
+                    None => serve(&mut ch, cfg, &mut st, cmds, via.is_remote()),
+                };
                 let error = end.as_ref().err().cloned();
                 sink(Event::Disconnected { name, error });
                 if let Ok(SessionEnd::Stop) = end {
@@ -471,7 +565,8 @@ fn run(cfg: &Config, sink: &Sink, cmds: &Receiver<Command>) -> Result<(), String
     }
 }
 
-/// TLS handshake + hello. Returns the channel and the phone's name if it may stream.
+/// TLS handshake + hello. Returns the channel, the phone's name and who it is if it may stream.
+#[allow(clippy::too_many_arguments)]
 fn admit(
     stream: TcpStream,
     tls_cfg: &Arc<ServerConfig>,
@@ -480,14 +575,22 @@ fn admit(
     cfg: &Config,
     cmds: &Receiver<Command>,
     peer: &str,
-) -> Result<(TlsChannel, String), String> {
+    front: &mut Option<&mut dyn Front>,
+) -> Result<(TlsChannel, String, Device), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(HELLO_TIMEOUT)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
     let mut ch = TlsChannel::accept(stream, Arc::clone(tls_cfg)).map_err(|e| format!("TLS handshake failed: {e}"))?;
 
-    let (status, name, extra) = read_hello(&mut ch, devices, st, cfg, cmds, peer)?;
+    let (mut status, name, mut extra, device) = read_hello(&mut ch, devices, st, cfg, cmds, peer)?;
+    let mut refused = false;
+    if let Some(f) = front {
+        if status == protocol::STATUS_OK && !f.admits(&device) {
+            (status, refused) = (protocol::STATUS_OFF, true);
+            extra.clear();
+        }
+    }
     let mut reply = protocol::reply(status);
     reply.extend_from_slice(&extra);
     ch.send(&reply).map_err(|e| format!("reply failed: {e}"))?;
@@ -495,6 +598,7 @@ fn admit(
         ch.close();
         thread::sleep(REJECT_DELAY);
         let why = match status {
+            _ if refused => "this device can't use the PC right now: nobody it belongs to is signed in, and it isn't allowed on the lock screen",
             protocol::STATUS_UNKNOWN_DEVICE => "not a paired phone (open pairing to add it)",
             protocol::STATUS_NOT_PAIRING => "tried to pair, but pairing is closed",
             protocol::STATUS_BAD_CODE => "wrong pairing code, PIN or password",
@@ -507,13 +611,13 @@ fn admit(
         return Err(why.into());
     }
     ch.socket().set_read_timeout(None).map_err(|e| e.to_string())?;
-    Ok((ch, name))
+    Ok((ch, name, device))
 }
 
 /// How long the PC waits for someone to click Accept.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 
-type Hello = (u8, String, Vec<u8>);
+type Hello = (u8, String, Vec<u8>, Device);
 
 fn read_name(ch: &mut TlsChannel) -> Result<Option<String>, String> {
     let mut len = [0u8; 1];
@@ -527,7 +631,11 @@ fn read_name(ch: &mut TlsChannel) -> Result<Option<String>, String> {
 }
 
 fn fail(status: u8) -> Result<Hello, String> {
-    Ok((status, String::new(), Vec::new()))
+    Ok((status, String::new(), Vec::new(), Device::default()))
+}
+
+fn device(token: &[u8], account: Option<String>) -> Device {
+    Device { id: identity::token_id(token), account }
 }
 
 fn read_hello(
@@ -548,10 +656,10 @@ fn read_hello(
         protocol::HELLO_AUTH => {
             let mut token = [0u8; protocol::TOKEN_LEN];
             ch.read_exact(&mut token).map_err(io)?;
-            Ok(match devices.find(&token) {
-                Some(name) => (protocol::STATUS_OK, name.to_string(), Vec::new()),
-                None => (protocol::STATUS_UNKNOWN_DEVICE, String::new(), Vec::new()),
-            })
+            match devices.find(&token) {
+                Some(name) => Ok((protocol::STATUS_OK, name.to_string(), Vec::new(), device(&token, None))),
+                None => fail(protocol::STATUS_UNKNOWN_DEVICE),
+            }
         }
         protocol::HELLO_PAIR => {
             let mut secret = [0u8; protocol::SECRET_LEN];
@@ -573,7 +681,7 @@ fn read_hello(
             let saved = devices.names().last().cloned().unwrap_or(name);
             (st.sink)(Event::Paired { name: saved.clone() });
             st.close_pairing(); // single use
-            Ok((protocol::STATUS_OK, saved, Vec::new()))
+            Ok((protocol::STATUS_OK, saved, Vec::new(), device(&token, None)))
         }
         protocol::HELLO_REQUEST => {
             let mut token = [0u8; protocol::TOKEN_LEN];
@@ -603,7 +711,7 @@ fn read_hello(
                         devices.add(&token, &name).map_err(|e| format!("could not save device: {e}"))?;
                         (st.sink)(Event::Paired { name: name.clone() });
                     }
-                    Ok((protocol::STATUS_OK, name, Vec::new()))
+                    Ok((protocol::STATUS_OK, name, Vec::new(), device(&token, None)))
                 }
                 Some((false, _)) => fail(protocol::STATUS_DECLINED),
                 None => fail(protocol::STATUS_NO_ANSWER),
@@ -654,7 +762,7 @@ fn read_hello(
                     devices.add(&token, &label).map_err(|e| format!("could not save device: {e}"))?;
                     (st.sink)(Event::Paired { name: label.clone() });
                     (st.log)(format!("{label} logged in with the account's {}", if accounts.find(&user).map(|a| a.kind) == Some(crate::accounts::Kind::Pin) { "PIN" } else { "password" }));
-                    Ok((protocol::STATUS_OK, label, m2.to_vec()))
+                    Ok((protocol::STATUS_OK, label, m2.to_vec(), device(&token, Some(account))))
                 }
                 None => {
                     st.lockout.failed(&user, now);
@@ -713,7 +821,7 @@ fn hex_str(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Command>, remote: bool) -> Result<SessionEnd, String> {
+pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost, cmds: &Receiver<Command>, remote: bool) -> Result<SessionEnd, String> {
     // Away from home (mobile data, other Wi-Fi) start at a safer quality; it rises if the link allows.
     let mut adapter = Adapter::new(cfg.bitrate_mbps, cfg.fps, Instant::now());
     let mut live = cfg.clone(); // settings the encoder runs with right now
@@ -723,26 +831,40 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         live.fps = adapter.current().fps;
     }
     let epoch = Instant::now();
-    let log = Arc::clone(&st.log);
+    let sink = st.sink();
+    let log: Log = {
+        let s = Arc::clone(&sink);
+        Arc::new(move |m| s(Event::Log(m)))
+    };
+    let awake = Awake::start();
+    if !desktop::covered() {
+        wake::wake_screen(&log);
+    }
     let mut monitors = displays::list();
     if live.display as usize >= monitors.len().max(1) {
         log(format!("display {} not found; streaming display 0", live.display));
         live.display = 0;
     }
-    let started = match st.known_path {
-        Some(p) => start_encoder(&live, Some(p), &log).or_else(|_| start_encoder(&live, None, &log)),
+    let started = match *st.known_way() {
+        Some(w) => start_patiently(&live, w, START_PATIENCE, &log),
         None => start_encoder(&live, None, &log),
     };
-    let (encoder, first, mut path) = started?;
+    let (encoder, first, mut way) = started?;
     // None while the phone doesn't show the picture.
     let mut encoder = Some(encoder);
-    st.known_path = Some(path);
-    let pad_status = st.pad;
-    let info = |live: &Config, count: usize| {
-        protocol::stream_info(live.codec.name(), live.display, count.max(1) as u32, pad_status.name())
+    remember(st, way);
+    let pad_status = st.pad();
+    let info = |live: &Config, way: Way, count: usize| {
+        protocol::stream_info(way.codec.name(), live.display, count.max(1) as u32, pad_status.name())
     };
-    if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
+    if let Err(e) = send_first(ch, &info(&live, way, monitors.len()), &first, epoch) {
         return Err(send_failed(e));
+    }
+    if way.chip == Chip::Processor && cfg.encoder != Some(Chip::Processor) {
+        log(SLOW_NOTICE.into());
+        if let Err(e) = ch.send(&protocol::encode_message(protocol::TYPE_NOTICE, now_us(epoch), SLOW_NOTICE.as_bytes())) {
+            return Err(send_failed(e));
+        }
     }
 
     let audio = (!cfg.no_audio).then(|| {
@@ -778,6 +900,8 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     let mut restarts = Restarts::new();
     // Set when the encoder must restart with new settings (quality or monitor change).
     let mut restart_with: Option<&'static str> = None;
+    // Set while the lock screen or an admin prompt covers the desktop: capture can't run then.
+    let mut covered: Option<Covered> = None;
 
     loop {
         let next = match &encoder {
@@ -791,21 +915,32 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         match next {
             Ok(frame) => {
                 let t = Instant::now();
-                if let Err(e) = send_frame(&mut ch, &frame, epoch) {
+                if let Err(e) = send_frame(ch, &frame, epoch) {
                     return Err(send_failed(e));
                 }
                 adapter.add_blocked(t.elapsed());
                 last_frame = Instant::now();
                 stats.add(&frame);
                 if let Some((fps, mbps)) = stats.take_if_due() {
-                    (st.sink)(Event::Stats { fps, mbps });
+                    sink(Event::Stats { fps, mbps, video: format!("{} {}", way.chip, way.codec.label()) });
                 }
             }
             Err(RecvTimeoutError::Timeout) if last_frame.elapsed() <= STALL_TIMEOUT => {}
+            Err(_) if desktop::covered() => {
+                drop(encoder.take());
+                covered = Some(Covered::new());
+                log("the lock screen or an admin prompt is showing; video continues after it".into());
+                if !st.secure_covered() {
+                    let notice = protocol::encode_message(protocol::TYPE_NOTICE, now_us(epoch), COVERED_NOTICE.as_bytes());
+                    if let Err(e) = ch.send(&notice) {
+                        return Err(send_failed(e));
+                    }
+                }
+            }
             Err(why) => {
                 // Screen capture ends when Windows takes the desktop away: a game or video going
-                // fullscreen, a resolution change, the lock screen or a UAC prompt. Restart it and
-                // keep the phone connected; the next frame is a keyframe so the phone recovers.
+                // fullscreen or a resolution change. Restart it and keep the phone connected; the
+                // next frame is a keyframe so the phone recovers.
                 let what = match why {
                     RecvTimeoutError::Timeout => "screen capture stalled (no frames for 3 s)",
                     RecvTimeoutError::Disconnected => "screen capture stopped (see the [ffmpeg] lines)",
@@ -817,16 +952,23 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                     live.display = 0;
                 }
                 injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
-                let (enc, first, p) = restart_encoder(&live, path, &log, &mut restarts)?;
+                let (enc, first, w) = restart_encoder(&live, way, &log, &mut restarts)?;
                 encoder = Some(enc);
-                path = p;
-                st.known_path = Some(p);
-                if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
+                way = w;
+                remember(st, way);
+                if let Err(e) = send_first(ch, &info(&live, way, monitors.len()), &first, epoch) {
                     return Err(send_failed(e));
                 }
                 last_frame = Instant::now();
                 log("screen capture is back".into());
             }
+        }
+
+        if covered.as_mut().is_some_and(|c| c.is_over(Instant::now(), desktop::covered)) {
+            covered = None;
+            // Windows refused what the phone let go of meanwhile.
+            input::send(&injector.release_all());
+            restart_with = Some("desktop");
         }
 
         if let Some(level) = adapter.tick(Instant::now()) {
@@ -845,16 +987,29 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
         }
         if let Some(why) = restart_with.take() {
             drop(encoder.take());
-            let (enc, first, p) = match start_encoder(&live, Some(path), &log) {
+            // Video was off for a while: the monitors may have changed or gone to sleep.
+            if matches!(why, "video" | "desktop") && !desktop::covered() {
+                wake::wake_screen(&log);
+                monitors = displays::list();
+                if live.display as usize >= monitors.len().max(1) {
+                    live.display = 0;
+                }
+                injector.set_area(monitors.get(live.display as usize).copied(), displays::virtual_screen());
+            }
+            let (enc, first, w) = match start_encoder(&live, Some(way), &log) {
                 Ok(r) => r,
-                Err(_) => restart_encoder(&live, path, &log, &mut restarts)?,
+                Err(_) if desktop::covered() => {
+                    covered = Some(Covered::new()); // locked again just now
+                    continue;
+                }
+                Err(_) => restart_encoder(&live, way, &log, &mut restarts)?,
             };
             encoder = Some(enc);
-            path = p;
+            way = w;
             if why == "display" {
                 log(format!("now streaming display {}", live.display));
             }
-            if let Err(e) = send_first(&mut ch, &info(&live, monitors.len()), &first, epoch) {
+            if let Err(e) = send_first(ch, &info(&live, way, monitors.len()), &first, epoch) {
                 return Err(send_failed(e));
             }
             last_frame = Instant::now();
@@ -976,17 +1131,17 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                 InMsg::FileStart { id, size, name } => {
                     log(format!("receiving {} from the phone ({})", crate::files::safe_name(&name), human_size(size)));
                     if let Some(o) = inbox.start(id, size, &name) {
-                        replies.push(file_outcome(&o, &log, st.sink, epoch));
+                        replies.push(file_outcome(&o, &log, &sink, epoch));
                     }
                 }
                 InMsg::FileData { id, data } => {
                     if let Some(o) = inbox.data(id, &data) {
-                        replies.push(file_outcome(&o, &log, st.sink, epoch));
+                        replies.push(file_outcome(&o, &log, &sink, epoch));
                     }
                 }
                 InMsg::FileEnd(id) => {
                     if let Some(o) = inbox.end(id) {
-                        replies.push(file_outcome(&o, &log, st.sink, epoch));
+                        replies.push(file_outcome(&o, &log, &sink, epoch));
                     }
                 }
                 InMsg::FileCancel(id) => {
@@ -1024,13 +1179,17 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
                     }
                 }
                 InMsg::Video(false) => {
+                    awake.watching(false);
                     if encoder.take().is_some() {
                         log("phone's screen is off or shows another app: video paused, sound goes on".into());
                     }
                     restart_with = None;
+                    covered = None;
                 }
                 InMsg::Video(true) => {
+                    awake.watching(true);
                     if encoder.is_none() {
+                        covered = None;
                         restart_with = Some("video");
                     }
                 }
@@ -1074,6 +1233,46 @@ fn serve(mut ch: TlsChannel, cfg: &Config, st: &mut State, cmds: &Receiver<Comma
     }
 }
 
+/// Keeps a way for later sessions, see `SessionHost::known_way`.
+fn remember(st: &mut dyn SessionHost, way: Way) {
+    if way.is_hardware() {
+        *st.known_way() = Some(way);
+    }
+}
+
+const SLOW_NOTICE: &str = "This PC's graphics chip can't compress video, so the processor does it: 30 frames a second, at most 1080p. A graphics driver update may help.";
+
+const COVERED_NOTICE: &str = "The PC is at its lock screen or shows an admin prompt. To use those from here, open Remote Play on the PC: Who can connect > Lock screen and admin prompts.";
+
+/// How often to look whether the desktop is back, and how long it must stay back.
+const COVERED_CHECK: Duration = Duration::from_millis(100);
+const COVERED_SETTLE: Duration = Duration::from_millis(400);
+
+/// Watches for the end of a lock screen or admin prompt.
+struct Covered {
+    next_check: Instant,
+    clear_since: Option<Instant>,
+}
+
+impl Covered {
+    fn new() -> Covered {
+        Covered { next_check: Instant::now(), clear_since: None }
+    }
+
+    /// True once the desktop has been back for `COVERED_SETTLE`.
+    fn is_over(&mut self, now: Instant, covered: impl Fn() -> bool) -> bool {
+        if now < self.next_check {
+            return false;
+        }
+        self.next_check = now + COVERED_CHECK;
+        if covered() {
+            self.clear_since = None;
+            return false;
+        }
+        now.duration_since(*self.clear_since.get_or_insert(now)) >= COVERED_SETTLE
+    }
+}
+
 fn file_outcome(o: &crate::files::Outcome, log: &Log, sink: &Sink, epoch: Instant) -> Vec<u8> {
     if o.ok {
         log(format!("file from the phone saved: {}", o.message));
@@ -1093,37 +1292,32 @@ fn human_size(bytes: u64) -> String {
 }
 
 /// Stream info, then the first frame of a newly started encoder.
-fn send_first(ch: &mut TlsChannel, info: &[u8], frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
+pub(crate) fn send_first(ch: &mut dyn Channel, info: &[u8], frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
     ch.send(&protocol::encode_message(protocol::TYPE_STREAM_INFO, now_us(epoch), info))?;
     send_frame(ch, frame, epoch)
 }
 
-/// Tries each capture path in turn and returns the first that produces a frame, and its path.
-/// `known` is a path that already worked this session; it is tried alone.
-fn start_encoder(cfg: &Config, known: Option<CapturePath>, log: &Log) -> Result<(Encoder, EncodedFrame, CapturePath), String> {
-    let paths: &[CapturePath] = match (known, cfg.path) {
-        (Some(CapturePath::Direct), _) => &[CapturePath::Direct],
-        (Some(CapturePath::Copy), _) => &[CapturePath::Copy],
-        (_, CapturePath::Auto) => &[CapturePath::Direct, CapturePath::Copy],
-        (_, CapturePath::Direct) => &[CapturePath::Direct],
-        (_, CapturePath::Copy) => &[CapturePath::Copy],
-    };
-    for (i, path) in paths.iter().enumerate() {
-        let enc = Encoder::start(cfg, *path, Arc::clone(log))?;
+/// Tries the ways to get video in turn and returns the first that produces a frame, and its way.
+/// `known` is a way that already worked; it is tried alone.
+pub(crate) fn start_encoder(cfg: &Config, known: Option<Way>, log: &Log) -> Result<(Encoder, EncodedFrame, Way), String> {
+    match known {
+        Some(way) => try_ways(cfg, &[way], log),
+        None => try_ways(cfg, &encoder::ways(cfg), log),
+    }
+}
+
+fn try_ways(cfg: &Config, ways: &[Way], log: &Log) -> Result<(Encoder, EncodedFrame, Way), String> {
+    for way in ways {
+        let enc = Encoder::start(cfg, *way, Arc::clone(log))?;
         match enc.frames.recv_timeout(FIRST_FRAME_TIMEOUT) {
             Ok(frame) => {
-                log(format!("streaming using the {path} capture path"));
-                return Ok((enc, frame, *path));
+                log(format!("streaming with {way}"));
+                return Ok((enc, frame, *way));
             }
-            Err(_) if i + 1 < paths.len() => {
-                log(format!("no frames from the {path} path; trying the next one"));
-            }
-            Err(_) => {}
+            Err(_) => log(format!("no video from {way}")),
         }
     }
-    Err("no capture path produced video. Check the [ffmpeg] errors; \
-         'ddagrab' needs ffmpeg 6.0+ and 'h264_nvenc' needs an NVIDIA driver"
-        .into())
+    Err("this PC produced no video (see the [ffmpeg] lines; the graphics driver may need an update)".into())
 }
 
 /// Most capture restarts allowed within `RESTART_WINDOW` before the session is ended.
@@ -1131,6 +1325,8 @@ const MAX_RESTARTS: usize = 10;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// While the desktop is unavailable (UAC prompt, lock screen), keep retrying this long.
 const RESTART_PATIENCE: Duration = Duration::from_secs(30);
+/// The same when a session starts, where the phone has no picture yet.
+const START_PATIENCE: Duration = Duration::from_secs(4);
 
 struct Restarts(Vec<Instant>);
 
@@ -1146,27 +1342,34 @@ impl Restarts {
     }
 }
 
-fn restart_encoder(
-    cfg: &Config,
-    path: CapturePath,
-    log: &Log,
-    restarts: &mut Restarts,
-) -> Result<(Encoder, EncodedFrame, CapturePath), String> {
+fn restart_encoder(cfg: &Config, way: Way, log: &Log, restarts: &mut Restarts) -> Result<(Encoder, EncodedFrame, Way), String> {
     if !restarts.allow() {
         return Err(format!("screen capture failed {MAX_RESTARTS} times in a minute (see the [ffmpeg] lines)"));
     }
+    start_patiently(cfg, way, RESTART_PATIENCE, log).map_err(|e| format!("screen capture could not restart: {e}"))
+}
+
+/// Starts video on a PC where `way` worked before. If it fails now, that is usually for a moment
+/// (a game going fullscreen, a monitor waking up), so another chip, or the slow mode on the
+/// processor, gets its turn only after `patience`.
+fn start_patiently(cfg: &Config, way: Way, patience: Duration, log: &Log) -> Result<(Encoder, EncodedFrame, Way), String> {
     let since = Instant::now();
     loop {
-        // Try the path that worked first; if the screen setup changed, try all of them.
-        match start_encoder(cfg, Some(path), log).or_else(|_| start_encoder(cfg, None, log)) {
-            Ok(r) => return Ok(r),
-            Err(e) if since.elapsed() > RESTART_PATIENCE => return Err(format!("screen capture could not restart: {e}")),
-            Err(_) => thread::sleep(Duration::from_secs(1)),
+        // The way that worked first; if the screen setup changed, the chip's other ways.
+        if let Ok(r) = start_encoder(cfg, Some(way), log) {
+            return Ok(r);
+        }
+        let last = since.elapsed() > patience;
+        let mut others = encoder::ways(cfg);
+        others.retain(|w| *w != way && (last || w.chip == way.chip));
+        match try_ways(cfg, &others, log) {
+            Err(_) if !last => thread::sleep(Duration::from_secs(1)),
+            result => return result,
         }
     }
 }
 
-fn send_failed(e: io::Error) -> String {
+pub(crate) fn send_failed(e: io::Error) -> String {
     match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
             "the phone stopped receiving for 15 s (Wi-Fi dropped out, or the phone app froze)".into()
@@ -1175,7 +1378,7 @@ fn send_failed(e: io::Error) -> String {
     }
 }
 
-fn send_frame(ch: &mut TlsChannel, frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
+pub(crate) fn send_frame(ch: &mut dyn Channel, frame: &EncodedFrame, epoch: Instant) -> io::Result<()> {
     let kind = if frame.keyframe { protocol::TYPE_KEYFRAME } else { protocol::TYPE_VIDEO };
     ch.send(&protocol::encode_message(kind, now_us(epoch), &frame.data))
 }
@@ -1200,8 +1403,8 @@ fn find_vpns(routes: Routes, port: u16) -> (Vec<VpnAddress>, Vec<Vpn>) {
         return (Vec::new(), Vec::new());
     }
     let vpns = vpn::detect();
-    let tailscale = reach::tailscale_ip().map(|ip| VpnAddress { name: "Tailscale", address: format!("{ip}:{port}"), phone: true });
-    let others = vpns.iter().map(|v| VpnAddress { name: v.name, address: format!("{}:{port}", v.ip), phone: v.phone });
+    let tailscale = reach::tailscale_ip().map(|ip| VpnAddress { name: "Tailscale".into(), address: format!("{ip}:{port}"), phone: true });
+    let others = vpns.iter().map(|v| VpnAddress { name: v.name.into(), address: format!("{}:{port}", v.ip), phone: v.phone });
     (tailscale.into_iter().chain(others).collect(), vpns)
 }
 
@@ -1221,7 +1424,7 @@ pub fn host_name() -> String {
 
 /// Finds the address other LAN devices use to reach this PC. Connecting a UDP socket sends
 /// no packets; it only asks the OS which local interface would route there.
-fn lan_ip() -> Option<std::net::IpAddr> {
+pub fn lan_ip() -> Option<std::net::IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("192.0.2.1:9").ok()?; // TEST-NET-1, never actually contacted
     Some(sock.local_addr().ok()?.ip())
@@ -1255,6 +1458,19 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_returns_only_after_the_desktop_stays_back() {
+        let mut c = Covered::new();
+        let t = Instant::now() + Duration::from_secs(1);
+        let ms = Duration::from_millis;
+        assert!(!c.is_over(t, || true));
+        assert!(!c.is_over(t + ms(200), || false));
+        assert!(!c.is_over(t + ms(400), || true)); // a second prompt right after the first
+        assert!(!c.is_over(t + ms(600), || false));
+        assert!(!c.is_over(t + ms(650), || panic!("too soon to look again")));
+        assert!(c.is_over(t + ms(1000), || false));
+    }
 
     #[test]
     fn routes_are_enforced() {

@@ -1,1 +1,5 @@
 target/
+*.exe
+*.h264
+*.jpg
+*.b64

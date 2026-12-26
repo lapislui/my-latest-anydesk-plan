@@ -10,7 +10,12 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows Server 2022 is the closest GitHub has to Windows 10.
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
@@ -18,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch ffmpeg (BtbN GPL build, includes ddagrab and h264_nvenc)
+      - name: Fetch ffmpeg (BtbN GPL build, includes ddagrab and the NVIDIA, Intel and AMD encoders)
         run: |
           curl -fsSL -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
           7z x -bd -offmpeg-dl ffmpeg.zip > /dev/null
@@ -26,29 +31,75 @@ jobs:
           filters=$(./ffmpeg.exe -hide_banner -filters)
           encoders=$(./ffmpeg.exe -hide_banner -encoders)
           grep ddagrab <<< "$filters"
-          grep h264_nvenc <<< "$encoders"
+          for e in h264_nvenc hevc_nvenc h264_qsv hevc_qsv h264_amf hevc_amf libx264; do grep -w "$e" <<< "$encoders"; done
           rm -rf ffmpeg.zip ffmpeg-dl
+          # The service setup refuses any other ffmpeg.exe.
+          echo "RPH_FFMPEG_SHA256=$(sha256sum ffmpeg.exe | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Test (host + app)
         run: |
-          cargo test --release --manifest-path ../../host/Cargo.toml
+          # In host/, for the settings in its .cargo folder.
+          (cd ../../host && cargo test --release)
           cargo test --release
 
+      - name: Test video (processor path for real, options for the graphics chips)
+        working-directory: host
+        timeout-minutes: 5
+        run: |
+          export RPH_FFMPEG="$(cygpath -w "$PWD/../desktop/src-tauri/ffmpeg.exe")"
+          cargo test --release --test video_windows -- --nocapture --test-threads=1
+
+      # Also after a failed test above, which still fails the job: they don't depend on each other.
+      - name: Lock screen service
+        if: ${{ !cancelled() }}
+        run: |
+          (cd ../../host && cargo build --release --bin remote-play-service)
+          cp ../../host/target/release/remote-play-service.exe .
+
+      - name: Test the service (installs it, locks this machine, removes it)
+        if: ${{ !cancelled() }}
+        working-directory: host
+        timeout-minutes: 8
+        env:
+          RPH_SERVICE_TEST: "1"
+        run: |
+          cp ../desktop/src-tauri/{remote-play-service,ffmpeg}.exe .
+          cargo test --release --test service_windows -- --nocapture
+
       - name: Build installer
-        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config '{"bundle":{"resources":{"ffmpeg.exe":"ffmpeg.exe"}}}'
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config '{"bundle":{"resources":{"ffmpeg.exe":"ffmpeg.exe","remote-play-service.exe":"remote-play-service.exe"}}}'
 
       - name: Portable folder
         run: |
           mkdir -p ../../dist/RemotePlay
-          cp target/release/remote-play.exe ffmpeg.exe ../../dist/RemotePlay/
+          cp target/release/remote-play.exe ffmpeg.exe remote-play-service.exe ../../dist/RemotePlay/
+
+      - name: Runs on a PC without the Visual C++ runtime
+        run: |
+          for f in ../../dist/RemotePlay/remote-play{,-service}.exe; do
+            if grep -aqi 'vcruntime140' "$f"; then echo "::error::$f needs vcruntime140.dll"; exit 1; fi
+          done
+
+      - name: The app starts and stays up
+        shell: pwsh
+        run: |
+          $env:RPH_DATA_DIR = Join-Path $env:RUNNER_TEMP 'app-start'
+          $p = Start-Process ../../dist/RemotePlay/remote-play.exe -PassThru
+          Start-Sleep 12
+          $p.Refresh()
+          if ($p.HasExited) { throw "the app closed itself, code $($p.ExitCode)" }
+          "::notice title=app start::window '$($p.MainWindowTitle)', responding $($p.Responding), $([Environment]::OSVersion.VersionString)"
+          Stop-Process -Id $p.Id
 
       - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
         with:
           name: remote-play-pc-installer
           path: desktop/src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-latest'
         with:
           name: remote-play-pc-portable
           path: dist/RemotePlay

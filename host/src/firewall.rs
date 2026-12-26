@@ -45,11 +45,19 @@ mod imp {
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no flashing console from the PC app
-        Command::new("powershell.exe")
+        Command::new(powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .output()
+    }
+
+    /// By its full path: the service runs this as SYSTEM, and folders in PATH can be open to users.
+    fn powershell_exe() -> std::path::PathBuf {
+        match crate::service::win::system_dir() {
+            Ok(d) => d.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+            Err(_) => r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        }
     }
 
     /// Single-quoted PowerShell string literal.
@@ -108,10 +116,17 @@ mod imp {
             .collect();
         // Only the address ranges of the routes the user allowed.
         let remote = routes.firewall_remote();
+        // The service takes the port from the app without a Windows prompt, so it must not remove
+        // other programs' rules on that port.
+        let clear_port = if crate::service::is_service_process() {
+            String::new()
+        } else {
+            format!("Get-NetFirewallPortFilter -Protocol TCP | Where-Object {{ $_.LocalPort -eq '{port}' }} | Get-NetFirewallRule | Remove-NetFirewallRule; ")
+        };
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
              Get-NetFirewallRule -DisplayName {name} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
-             Get-NetFirewallPortFilter -Protocol TCP | Where-Object {{ $_.LocalPort -eq '{port}' }} | Get-NetFirewallRule | Remove-NetFirewallRule; \
+             {clear_port}\
              New-NetFirewallRule -DisplayName {name} -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} \
                -Program {exe} -Profile Private -RemoteAddress {remote} -Description '{tag}' | Out-Null; \
              Get-NetFirewallRule -DisplayName {find},{vpn} -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
@@ -189,8 +204,12 @@ pub fn install(port: u16, routes: Routes) -> Result<(), String> {
 /// something is off.
 pub fn ensure(port: u16, routes: Routes, vpns: &[Vpn], log: &dyn Fn(String)) {
     if !imp::rule_ok(port, routes, vpns) {
-        log("updating the firewall rule: click Yes on the Windows prompt".into());
-        match imp::request_install(port, routes) {
+        if !crate::service::is_service_process() {
+            log("updating the firewall rule: click Yes on the Windows prompt".into());
+        }
+        // The Windows service already has the rights; the app has to ask for them.
+        let result = if crate::service::is_service_process() { imp::install(port, routes, vpns) } else { imp::request_install(port, routes) };
+        match result {
             Ok(()) if imp::rule_ok(port, routes, vpns) => {
                 log(format!("firewall rule set: this program only, Private networks, allowing {routes}"));
                 for v in vpns {

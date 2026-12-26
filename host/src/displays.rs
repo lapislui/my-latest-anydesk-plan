@@ -32,9 +32,43 @@ pub fn list() -> Vec<Rect> {
     out
 }
 
+/// PCI vendor numbers of the graphics cards, the one `list` looks at first. Empty if they can't
+/// be listed.
+#[cfg(windows)]
+pub fn vendors() -> Vec<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let mut out = Vec::new();
+    // SAFETY: COM calls on interfaces we own; each result is checked.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+        while let Ok(adapter) = factory.EnumAdapters1(out.len() as u32) {
+            out.push(adapter.GetDesc1().map_or(0, |d| d.VendorId));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn vendors() -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(not(windows))]
 pub fn list() -> Vec<Rect> {
     Vec::new()
+}
+
+/// The primary monitor. Windows always places it at 0,0.
+#[cfg(windows)]
+pub fn primary() -> Rect {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: plain Win32 calls with value arguments.
+    unsafe { Rect { x: 0, y: 0, w: GetSystemMetrics(SM_CXSCREEN), h: GetSystemMetrics(SM_CYSCREEN) } }
+}
+
+#[cfg(not(windows))]
+pub fn primary() -> Rect {
+    virtual_screen()
 }
 
 /// The whole Windows desktop across all monitors.

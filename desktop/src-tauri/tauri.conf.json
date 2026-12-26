@@ -36,7 +36,8 @@
     "shortDescription": "Use your PC from your phone",
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./hooks.nsh"
       }
     }
   }

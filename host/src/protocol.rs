@@ -232,20 +232,36 @@ pub fn host_info(lan: &str, vpns: &[(String, &str)], internet: Option<&str>, rou
 
 /// Takes every complete message from the front of `buf`. Incomplete bytes stay in `buf`.
 pub fn drain_messages(buf: &mut Vec<u8>) -> Vec<InMsg> {
+    drain_raw(buf).iter().map(|m| parse_raw(m)).collect()
+}
+
+/// Like `drain_messages`, but leaves each message in its wire form (to pass it on).
+pub fn drain_raw(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while buf.len() - pos >= 3 {
-        let kind = buf[pos];
         let len = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
         if buf.len() - pos - 3 < len {
             break;
         }
-        let p = &buf[pos + 3..pos + 3 + len];
-        out.push(parse(kind, p));
+        out.push(buf[pos..pos + 3 + len].to_vec());
         pos += 3 + len;
     }
     buf.drain(..pos);
     out
+}
+
+/// Reads one message from `drain_raw`.
+pub fn parse_raw(message: &[u8]) -> InMsg {
+    parse(message[0], &message[3..])
+}
+
+/// A phone -> host message in wire form.
+pub fn encode_in(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut m = vec![kind];
+    m.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    m.extend_from_slice(payload);
+    m
 }
 
 fn parse(kind: u8, p: &[u8]) -> InMsg {
