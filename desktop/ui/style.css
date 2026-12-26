@@ -30,6 +30,7 @@ svg { width: 18px; height: 18px; flex: none; }
 .dot.stopped { background: var(--bad); }
 
 .banner { padding: 9px 16px; text-align: center; font-size: 13px; }
+.row.version { margin-top: 16px; }
 .banner button { margin-left: 8px; }
 .banner.bad { background: var(--bad); color: #fff; }
 .banner.info { background: #134e4a; color: #d5f5f0; }
