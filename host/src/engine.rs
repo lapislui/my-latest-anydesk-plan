@@ -51,6 +51,8 @@ const REMOTE_START_MBPS: u32 = 8;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Pause after a rejected device, which slows down anyone guessing.
 const REJECT_DELAY: Duration = Duration::from_secs(1);
+/// How long a phone app may take to say its version before it counts as an old one.
+const VERSION_PATIENCE: Duration = Duration::from_secs(15);
 /// How often the idle listener checks for commands.
 const IDLE_TICK: Duration = Duration::from_millis(50);
 /// How often the idle host looks for VPNs that were started or stopped.
@@ -90,6 +92,8 @@ pub enum Event {
     Stats { fps: f64, mbps: f64, video: String },
     /// Whether virtual game controllers work: "ready", "missing" (ViGEmBus driver) or "off".
     Gamepad { status: String },
+    /// The version of the phone app that is connected; 0 = one from before it said so.
+    PhoneApp { version: u16 },
     /// A file from the phone was saved at `path`.
     FileReceived { path: String },
     Log(String),
@@ -894,6 +898,8 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
     };
 
     let mut inbuf = Vec::new();
+    // The phone app says its version right after the stream info. An old one never does.
+    let mut version_due = Some(Instant::now() + VERSION_PATIENCE);
     let mut stats = Stats::new();
     stats.add(&first);
     let mut last_frame = Instant::now();
@@ -904,6 +910,10 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
     let mut covered: Option<Covered> = None;
 
     loop {
+        if version_due.is_some_and(|t| Instant::now() > t) {
+            version_due = None;
+            sink(Event::PhoneApp { version: 0 });
+        }
         let next = match &encoder {
             Some(e) => e.frames.recv_timeout(STREAM_TICK),
             None => {
@@ -1191,6 +1201,12 @@ pub(crate) fn serve(ch: &mut dyn Channel, cfg: &Config, st: &mut dyn SessionHost
                     if encoder.is_none() {
                         covered = None;
                         restart_with = Some("video");
+                    }
+                }
+                InMsg::PhoneApp(version) => {
+                    // It comes again with every new stream info.
+                    if version_due.take().is_some() {
+                        sink(Event::PhoneApp { version });
                     }
                 }
                 InMsg::Unknown(_) => {}

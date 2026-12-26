@@ -82,7 +82,7 @@ fn print_event(e: Event) {
         // The engine logs reachability changes as they happen.
         Event::Reach { .. } => {}
         // Both are also logged.
-        Event::Gamepad { .. } | Event::FileReceived { .. } => {}
+        Event::Gamepad { .. } | Event::PhoneApp { .. } | Event::FileReceived { .. } => {}
         // The console host can't show an Accept button; requests time out (use the PC app).
         Event::AccessRequest { name, .. } => println!("[host] {name} asks to connect; the console host can't accept requests, use the PC app or an account PIN"),
         Event::AccessRequestClosed { .. } => {}

@@ -40,6 +40,8 @@ pub struct Settings {
     pub allow_requests: bool,
     /// Allow logins with an account's PIN or password (unattended access).
     pub allow_accounts: bool,
+    /// Install new versions by itself while nobody uses Remote Play.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +66,7 @@ impl Default for Settings {
             gamepad: true,
             allow_requests: true,
             allow_accounts: true,
+            auto_update: true,
         }
     }
 }

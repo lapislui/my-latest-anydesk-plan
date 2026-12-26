@@ -33,12 +33,19 @@ Everything between the PC and the phone is encrypted with TLS 1.3, and the PC on
 
 ### PC
 
-1. GitHub → Actions → **Windows PC app** → latest green run → download `remote-play-pc-installer` (or `remote-play-pc-portable` if you prefer no installer). ffmpeg is included; nothing else to install.
+1. Download `RemotePlay-<version>-setup.exe` from [the newest release](https://github.com/lapislui/my-latest-anydesk-plan/releases/latest). ffmpeg is included; nothing else to install. (Test builds: Actions → **Windows PC app** → a green run → `remote-play-pc-installer`, or `remote-play-pc-portable` for no installer.)
 2. Run the installer (no admin needed). Remote Play opens and adds an icon to the tray.
    - First start: Windows asks "Do you want to allow this app to make changes?" → **Yes**. That adds a firewall rule for this program only, on Private networks, from your home network only.
    - If the app says your Wi-Fi is Public: Settings → Network & internet → Wi-Fi → your network → Network profile type → **Private**.
 3. With no phone paired yet, the window shows a QR code (5 minutes, single use). Later: **Show QR code** pairs another phone.
 4. Closing the window keeps it running in the tray. Right-click the tray icon → **Quit** to stop it.
+
+### Updates
+
+- The PC app looks for a new release a minute after it starts and then every 6 hours. It installs it by itself when no device has been connected for 5 minutes and its window is closed, then starts again in the tray. With the window open it shows **Update now** instead. Settings → **Install updates by itself** turns that off; **Check for updates** is below it.
+- Lock screen control is a separate program with full rights over the PC, so it never updates silently. The PC app shows **Finish the update**, and Windows asks once. Until then the older one keeps working, and an allowed phone can answer that Windows prompt.
+- The portable version can't update itself; it only tells you.
+- The phone app can't update itself either: it is built and signed in Google AI Studio. The PC and the phone tell each other their version, and both say so when the phone app has to be built again. Install the new one over the old one.
 
 ### Phone
 
@@ -95,12 +102,21 @@ Host data (key, paired phones) lives in `%APPDATA%\RemotePlay`. Delete that fold
 - **Game doesn't react to the gamepad**: the PC app's Game controller box must say Ready. If it asks for the driver, install ViGEmBus and click "check again".
 - **Connection timed out**: PC and phone on different Wi-Fi, the network is set to Public, or you clicked No on the permission prompt (restart the app to be asked again).
 
+## Publishing a new version
+
+1. Raise `version` in `desktop/src-tauri/Cargo.toml` and add a section for it at the top of `CHANGELOG.md`. The app shows that text.
+2. If the phone app has to change: raise `PHONE_APP` in `host/src/protocol.rs` and `PHONE_APP_VERSION` in `docs/ai-studio-prompt.md` (a test compares them).
+3. Merge to `main`. **Windows PC app** builds and tests it, updates a real installed copy, then signs and publishes the release. Installed apps pick it up within 6 hours. Merging without a new version publishes nothing.
+
+This needs the update key once, as the repository secret `TAURI_SIGNING_PRIVATE_KEY`. If the key is ever lost, installed apps can't take updates any more and need one install by hand with a new key. To take back a bad release, publish a higher version: apps never go back to a lower one.
+
 ## Security design
 
 - Host identity: self-signed ECDSA certificate created on first run. The phone pins its SHA-256 fingerprint from the QR code, so no one can impersonate the PC.
 - Pairing: the QR carries a single-use 128-bit secret valid for 5 minutes. The phone sends it over TLS together with a new random 256-bit token; the host stores only the token's SHA-256.
 - Every later connection: pinned TLS 1.3, then the token. Unknown devices are dropped before any video is sent, with a 1-second delay after each rejection.
 - Input, clipboard, gamepad, file and game messages are only accepted after that check, on the encrypted connection. The phone can only start games by id from the PC's own scan, never an arbitrary program. Received file names are stripped of folders and reserved names and never overwrite an existing file. Keys and buttons still held when a phone disconnects are released.
+- Updates: the installer must be signed with this project's update key, for exactly the version it claims to be. The public half is in `desktop/src-tauri/tauri.conf.json`; the private half is only in the repository's Actions secrets. This is not a Windows (Authenticode) signature.
 - Firewall: inbound allow only for the Remote Play program, TCP on its port, Private profile, local subnet.
 
 ## Wire format (v3)
@@ -109,4 +125,4 @@ TLS 1.3. Phone sends `RPH3` + kind (1 = token, 2 = pairing) + fields; host answe
 
 Host → phone: `u32 len, u8 type, u64 host_time_us, payload`. Types: 0 video, 1 keyframe, 2 pong, 3 audio (`u32 rate, u8 channels, s16le PCM`, older hosts), 4 clipboard text, 5 host addresses, 6 Opus audio (`u32 rate, u8 channels, packet`), 7 stream info, 8 game library JSON, 9/10/11 file start/data/end, 12 file result, 13 notice, 14 typing spot (`u16 top, u16 bottom` down the streamed monitor, only while the phone's keyboard is open), 15 now playing (JSON), 16 cover (`u32 number, JPEG/PNG`), 17 mouse pointer (`u16 x, u16 y`, only while the phone is zoomed in).
 
-Phone → host: `u8 kind, u16 len, payload`. Kinds: 1 ping, 2 mouse move, 3 mouse position, 4 button, 5 scroll, 6 key (Windows VK), 7 text, 8 clipboard, 9 gamepad, 10 library request, 11 start game, 12/13/14 file start/data/end, 15 monitor, 16 file cancel, 17 phone keyboard open/closed, 18 zoomed in/out, 19 media command, 20 video off/on. Details in `host/src/protocol.rs` and `docs/ai-studio-prompt.md`.
+Phone → host: `u8 kind, u16 len, payload`. Kinds: 1 ping, 2 mouse move, 3 mouse position, 4 button, 5 scroll, 6 key (Windows VK), 7 text, 8 clipboard, 9 gamepad, 10 library request, 11 start game, 12/13/14 file start/data/end, 15 monitor, 16 file cancel, 17 phone keyboard open/closed, 18 zoomed in/out, 19 media command, 20 video off/on, 21 phone app version. Details in `host/src/protocol.rs` and `docs/ai-studio-prompt.md`.

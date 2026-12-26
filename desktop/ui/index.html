@@ -40,6 +40,20 @@
     Connecting from this PC to another PC comes in the next update. Today, connect to this PC from the phone app using the ID below.
   </div>
   <div class="banner bad" id="error" hidden></div>
+  <div class="banner info" id="update-note" hidden>
+    <span id="update-text"></span>
+    <button id="update-now" class="small">Update now</button>
+    <button id="update-get" class="small">Download</button>
+  </div>
+  <div class="banner info" id="service-note" hidden>
+    One step left: lock screen control still runs the older version. Windows asks you to confirm.
+    <button id="service-finish" class="small">Finish the update</button>
+  </div>
+  <div class="banner info" id="phone-note" hidden>
+    Your phone has an older phone app than this PC app. Most things keep working; build the new one to get everything.
+    <button id="phone-get" class="small">Get the new text for AI Studio</button>
+    <button id="phone-later" class="outline small">Later</button>
+  </div>
 
   <main>
     <!-- Big ID -->
@@ -218,6 +232,7 @@
         <label class="check"><input type="checkbox" name="clipboard"> Share the clipboard (text)</label>
         <label class="check"><input type="checkbox" name="gamepad"> Let the phone act as an Xbox controller</label>
         <label class="check"><input type="checkbox" name="start_with_windows"> Start with Windows (in the tray)</label>
+        <label class="check"><input type="checkbox" name="auto_update"> Install updates by itself when no device is connected</label>
         <div class="grid">
           <label>Quality (Mbit/s)<input type="number" name="bitrate_mbps" min="1" max="200"></label>
           <label>Frame rate<input type="number" name="fps" min="1" max="240"></label>
@@ -252,6 +267,10 @@
           <button type="submit">Save and restart</button>
         </div>
       </form>
+      <div class="row version">
+        <span class="sub grow" id="version-text" role="status"></span>
+        <button id="update-check" class="outline small">Check for updates</button>
+      </div>
     </div>
     <div id="dtab-log" hidden>
       <pre id="log"></pre>

@@ -1,0 +1,2 @@
+# Git for Windows would add carriage returns, which bash can't run.
+*.sh text eol=lf

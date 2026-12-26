@@ -3,7 +3,7 @@ Build (or update) a native Android app in Kotlin with Jetpack Compose, called "R
 Target phone: Samsung Galaxy A31, Android 12, MediaTek Helio P65. minSdk 29, targetSdk 35. No backend, no Firebase, no login, no analytics, no ads. Permissions: INTERNET, ACCESS_NETWORK_STATE (needed to read the Wi-Fi and VPN state), VIBRATE, WAKE_LOCK, FOREGROUND_SERVICE and FOREGROUND_SERVICE_MEDIA_PLAYBACK only; Android asks the user nothing for any of these (the QR scanner needs no camera permission, files are picked with the system file picker and saved through MediaStore, which need no storage permission). Extra dependency allowed: io.coil-kt:coil-compose:2.7.0 for game cover pictures.
 
 The PC side already exists and is fixed (protocol version 3, "RPH3", with the game, file and monitor messages added in PC app 0.4 and the ID,
-request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 kind 17, and then message types 15 to 17 and kinds 18 to 20 added after that; older PC apps simply ignore the new kinds). The home screen gets the new layout described under
+request and PIN/password logins added in PC app 0.5, and the "vpn" address lines, message type 14 kind 17, and then message types 15 to 17 and kinds 18 to 20 added after that, and the version check, kind 21 and the "phone" line of type 5, in PC app 0.6; older PC apps simply ignore the new kinds). The home screen gets the new layout described under
 SCREENS; if a picture of it is attached, match that picture. Keep the app's own logo, fonts and teal accent everywhere, and leave the stream
 screen as it is described here. The protocol below must be implemented byte for byte, or the PC will reject the phone. All integers are big-endian unless the text says otherwise.
 
@@ -108,7 +108,7 @@ SCREENS
       - These follow CONNECT BY ID or PAIRING LINK below, then save the PC (see STORAGE) and open the stream screen.
 
    SIDE MENU (a ModalNavigationDrawer; opens with the menu icon or a swipe from the left edge): the logo and
-      name, then "Scan QR code", "Paste pairing link", "Settings", "Help", and the app version in small gray text at the bottom.
+      name, then "Scan QR code", "Paste pairing link", "Settings", "Help", and "Phone app <PHONE_APP_VERSION>" in small gray text at the bottom (see VERSION CHECK).
 
    HELP sheet (bottom sheet), three short parts:
       - "Find the PC's ID": "Open Remote Play on the PC. The 9-digit ID is at the top."
@@ -380,7 +380,7 @@ Reject payloadLength above 16 MB (close with an error). Skip the payload of any 
   usually 48000 Hz, 2 channels). See SOUND.
 - type 4 = clipboard text copied on the PC, UTF-8.
 - type 5 = the PC's current addresses, sent once right after the OK reply: UTF-8 lines "key=value" separated
-  by "\n", keys lan, routes, id, ts, vpn and wan (ts, vpn and wan only when available; ignore keys you
+  by "\n", keys lan, routes, id, phone, ts, vpn and wan (ts, vpn and wan only when available; phone is for the VERSION CHECK; ignore keys you
   don't know). id is the PC's 9-digit ID:
   save it as pcId. Save lan as lanAddress and wan as internetAddress; when
   wan is missing, keep the saved value. "vpn" can appear several times, one line per VPN the PC runs, best first:
@@ -445,6 +445,7 @@ Every message: u8 kind, u16 payloadLength, then the payload.
 | 18   | zoomed         | u8 on: 1 the picture is zoomed in (the PC then sends type 17), 0 it is not any more |
 | 19   | media          | u8 command: 1 play, 2 pause, 3 play/pause, 4 next, 5 previous (1 byte); 6 seek, then u64 milliseconds (9 bytes) |
 | 20   | video          | u8 on: 0 the PC stops sending video (sound and everything else go on), 1 video starts again with a type 7 and a keyframe |
+| 21   | phone app      | u16 PHONE_APP_VERSION, sent after every type 7 (see VERSION CHECK)       |
 
 Example: a ping is 11 bytes: 01 00 08 then the 8-byte time. A left click is two messages: 04 00 02 01 01 and 04 00 02 01 00.
 
@@ -1016,6 +1017,34 @@ MONITORS
   monitor being shown; nothing else to change on the phone.
 
 ==================================================
+VERSION CHECK
+==================================================
+
+The PC app updates itself. This phone app doesn't: I build it here and install it over the old one. So both sides tell
+each other their version, and the app says so when one of them is behind.
+
+- Define this line exactly, at the top level of the file with the protocol constants:
+const val PHONE_APP_VERSION = 10
+  Set versionCode to the same number and versionName to "10". Never change the applicationId, or the new app installs next
+  to the old one and every PC has to be added again.
+- After EVERY type 7 (not only the first), queue kind 21 with PHONE_APP_VERSION as u16: 15 00 02 00 0A.
+- The "phone" line of type 5 (e.g. "phone=10") is the phone app version that goes with that PC app. Save it with the PC as
+  pcPhoneApp. If a type 5 has no such line, save 0. A PC that has not sent a type 5 to this version of the app yet: -1.
+- On the home screen, between the address box and the "Your PC" block, show at most one card (#2A2B2F, 8 dp corners, orange
+  icon) about the saved PCs:
+  - Any pcPhoneApp greater than PHONE_APP_VERSION: title "Phone app update", text "<PC name> goes with phone app <n>. This is
+    <PHONE_APP_VERSION>. Build the new one in Google AI Studio and install it over this one; don't uninstall this one first,
+    or your PCs are gone.", buttons "Get the text" (opens
+    https://github.com/lapislui/my-latest-anydesk-plan/releases/latest in the browser with Intent.ACTION_VIEW; catch
+    ActivityNotFoundException) and "Later".
+  - Otherwise, any pcPhoneApp from 0 up to PHONE_APP_VERSION - 1: title "PC app update", text "Remote Play on <PC name> is older than
+    this phone app. It updates itself when no device is connected, or open it on the PC and press Check for updates.",
+    button "Later".
+  - "Later" hides that card until the numbers change (save the PC's fingerprint with pcPhoneApp and PHONE_APP_VERSION).
+- Never block or refuse a connection because of these numbers, and never show the card on the stream screen.
+- Never download or install an APK from inside the app, and add no permission for it.
+
+==================================================
 MUST STILL WORK (check each one in the code before you finish)
 ==================================================
 
@@ -1025,7 +1054,8 @@ MUST STILL WORK (check each one in the code before you finish)
 4. Every tap, long press, drag, scroll and pinch shows its circles above the video.
 5. The notification player shows what plays on the PC, and its buttons, the lock screen, earbuds and a watch control the PC.
 6. With the phone locked, the PC's sound goes on, and unlocking brings the picture back within about 3 seconds.
-7. Everything else described above: home screen, connect by ID, keyboard with the picture sliding up, session menu, gamepad,
+7. Kind 21 goes out after every type 7, and no version difference ever stops a connection.
+8. Everything else described above: home screen, connect by ID, keyboard with the picture sliding up, session menu, gamepad,
    games, files, monitors, clipboard, reconnect.
 
 Deliver the complete project with every file. No placeholders, no TODOs, no features beyond this.

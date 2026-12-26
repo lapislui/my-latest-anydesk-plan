@@ -1,6 +1,7 @@
 [package]
 name = "remote-play"
-version = "0.4.0"
+# Raising this and merging to main publishes a release that installed apps update to (see README).
+version = "0.6.0"
 edition = "2021"
 description = "Remote Play PC app: tray, pairing, settings and status for the host"
 license = "GPL-3.0-or-later"
@@ -18,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 rph-host = { path = "../../host" }
+# New versions from GitHub Releases, checked against the key in tauri.conf.json.
+tauri-plugin-updater = "2.14"
+semver = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Windows Hello check before showing or changing accounts and access settings.

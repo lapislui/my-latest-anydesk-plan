@@ -26,7 +26,8 @@
 //!     type 5 host addresses, sent once right after the reply: UTF-8 lines "key=value\n" with
 //!            lan=<IP:port>, routes=<letters l,t,i of the allowed routes> and id=<9-digit PC ID> always,
 //!            ts=<VPN IP:port> (Tailscale, else ZeroTier) and wan=<internet IP:port> when available,
-//!            and one vpn=<IP:port> <VPN name> line for every VPN a phone can use
+//!            and one vpn=<IP:port> <VPN name> line for every VPN a phone can use, and
+//!            phone=<n>, the version of the phone app that goes with this PC app
 //!     type 7 stream info, sent right before the first frame of every (re)started stream:
 //!            UTF-8 lines codec=<h264|hevc>, display=<index>, displays=<count>,
 //!            gamepad=<ready|missing|off>. A codec change means: recreate the video decoder.
@@ -67,6 +68,11 @@
 //!                            6 seek, followed by u64 milliseconds)
 //!     kind 20 video:         u8 on (0 stop sending video, the phone's screen is off or shows another app;
 //!                            1 start again with stream info and a keyframe). Sound and the rest go on.
+//!     kind 21 phone app:     u16 version of the phone app, sent after every type 7. Older ones don't send it.
+
+/// Version of docs/ai-studio-prompt.md, the phone app that goes with this code. Raise it here and
+/// there whenever the phone app has to be built again.
+pub const PHONE_APP: u16 = 10;
 
 pub const MAGIC: &[u8; 4] = b"RPH3";
 pub const HELLO_AUTH: u8 = 1;
@@ -137,6 +143,7 @@ pub enum InMsg {
     Zoomed(bool),
     Media(MediaCommand),
     Video(bool),
+    PhoneApp(u16),
     Unknown(u8),
 }
 
@@ -217,7 +224,7 @@ pub fn audio_payload(sample_rate: u32, channels: u8, pcm_le: &[u8]) -> Vec<u8> {
 /// `vpns` are (address, VPN name), best first. The first also goes out as `ts`, the only VPN
 /// address phone apps before v6 know.
 pub fn host_info(lan: &str, vpns: &[(String, &str)], internet: Option<&str>, routes: &str, id: &str) -> Vec<u8> {
-    let mut s = format!("lan={lan}\nroutes={routes}\nid={id}\n");
+    let mut s = format!("lan={lan}\nroutes={routes}\nid={id}\nphone={PHONE_APP}\n");
     if let Some((address, _)) = vpns.first() {
         s.push_str(&format!("ts={address}\n"));
     }
@@ -305,6 +312,7 @@ fn parse(kind: u8, p: &[u8]) -> InMsg {
         (18, 1) => InMsg::Zoomed(p[0] != 0),
         (19, _) => MediaCommand::parse(p).map_or(InMsg::Unknown(19), InMsg::Media),
         (20, 1) => InMsg::Video(p[0] != 0),
+        (21, 2) => InMsg::PhoneApp(u16_at(0)),
         (k, _) => InMsg::Unknown(k),
     }
 }
@@ -365,6 +373,7 @@ mod tests {
         b.extend([19, 0, 1, 4]);
         b.extend([20, 0, 1, 0]);
         b.extend([19, 0, 1, 77]);
+        b.extend([21, 0, 2, 1, 4]);
         let m = drain_messages(&mut b);
         assert_eq!(
             m[0],
@@ -382,11 +391,19 @@ mod tests {
         assert_eq!(m[10], InMsg::Media(MediaCommand::Next));
         assert_eq!(m[11], InMsg::Video(false));
         assert_eq!(m[12], InMsg::Unknown(19));
+        assert_eq!(m[13], InMsg::PhoneApp(260));
         assert_eq!(cover(2, &[7]), vec![0, 0, 0, 2, 7]);
         assert_eq!(typing_spot(0x1234, 0x5678), vec![0x12, 0x34, 0x56, 0x78]);
         assert!(b.is_empty());
         assert_eq!(file_result(7, true, "ok"), vec![0, 0, 0, 7, 1, b'o', b'k']);
         assert_eq!(stream_info("hevc", 1, 2, "ready"), b"codec=hevc\ndisplay=1\ndisplays=2\ngamepad=ready\n".to_vec());
+    }
+
+    #[test]
+    fn phone_app_prompt_has_the_same_version() {
+        let prompt = include_str!("../../docs/ai-studio-prompt.md");
+        let line = format!("const val PHONE_APP_VERSION = {PHONE_APP}");
+        assert!(prompt.lines().any(|l| l == line));
     }
 
     #[test]
@@ -402,7 +419,7 @@ mod tests {
         let vpns = [("100.80.1.2:47900".to_string(), "Tailscale"), ("10.147.17.5:47900".to_string(), "ZeroTier")];
         assert_eq!(
             String::from_utf8(host_info("192.168.1.6:47900", &vpns, None, "lt", "123456789")).unwrap(),
-            "lan=192.168.1.6:47900\nroutes=lt\nid=123456789\nts=100.80.1.2:47900\nvpn=100.80.1.2:47900 Tailscale\nvpn=10.147.17.5:47900 ZeroTier\n"
+            format!("lan=192.168.1.6:47900\nroutes=lt\nid=123456789\nphone={PHONE_APP}\nts=100.80.1.2:47900\nvpn=100.80.1.2:47900 Tailscale\nvpn=10.147.17.5:47900 ZeroTier\n")
         );
     }
 }
