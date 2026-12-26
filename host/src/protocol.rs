@@ -402,7 +402,8 @@ mod tests {
     #[test]
     fn phone_app_prompt_has_the_same_version() {
         let prompt = include_str!("../../docs/ai-studio-prompt.md");
-        assert!(prompt.contains(&format!("const val PHONE_APP_VERSION = {PHONE_APP}\n")));
+        let line = format!("const val PHONE_APP_VERSION = {PHONE_APP}");
+        assert!(prompt.lines().any(|l| l == line));
     }
 
     #[test]
