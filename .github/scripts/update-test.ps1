@@ -14,6 +14,10 @@ try {
     $old = AppVersion
     if ($old -like '99*') { throw "the old installer is already $old" }
 
+    # Without a paired phone the app shows its pairing code at the start, and it never updates meanwhile.
+    New-Item -ItemType Directory -Force $data | Out-Null
+    Set-Content (Join-Path $data 'paired.txt') (('ab' * 32) + ' Test phone')
+
     # A file changed after signing must be refused.
     $new = "$env:RUNNER_TEMP\site\new-setup.exe"
     Copy-Item $new "$env:RUNNER_TEMP\good.exe"
